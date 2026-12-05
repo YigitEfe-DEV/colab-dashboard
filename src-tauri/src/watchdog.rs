@@ -1,0 +1,1756 @@
+use crate::colab::{self, LiveSessionInfo, WorkerHealthEval, WorkerHealthResponse};
+use crate::config::ServiceId;
+use crate::state::{
+    parse_positive_u64_env, AppState, BootStage, DriveStatus, LogLevel, ManagedChild,
+    ServiceRuntimeState, ServiceStatus, UsageSnapshot, VmResources,
+};
+use chrono::Utc;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+const DEFAULT_WATCHDOG_TICK_SECS: u64 = 15;
+const DEFAULT_USAGE_POLL_INTERVAL_SECS: u64 = 60;
+const HEALTH_FAILURE_THRESHOLD: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WatchdogCadenceConfig {
+    pub tick_secs: u64,
+    pub active_every_n_ticks: u64,
+    pub idle_every_n_ticks: u64,
+    pub unauth_retry_every_n_ticks: u64,
+}
+
+pub(crate) fn compute_watchdog_cadence_config(
+    tick_secs: u64,
+    idle_usage_interval_secs: u64,
+) -> WatchdogCadenceConfig {
+    let tick = tick_secs.max(1);
+    let idle_secs = idle_usage_interval_secs.max(1);
+    let idle_every_n_ticks = idle_secs.div_ceil(tick).max(1);
+    let active_every_n_ticks = (idle_every_n_ticks / 2).max(1);
+    let unauth_retry_every_n_ticks = 300u64.div_ceil(tick).max(idle_every_n_ticks);
+    WatchdogCadenceConfig {
+        tick_secs: tick,
+        active_every_n_ticks,
+        idle_every_n_ticks,
+        unauth_retry_every_n_ticks,
+    }
+}
+
+pub(crate) fn watchdog_cadence_config_from_env() -> WatchdogCadenceConfig {
+    let tick_secs = parse_positive_u64_env(
+        std::env::var("COLAB_WATCHDOG_TICK_SECS").ok().as_deref(),
+        DEFAULT_WATCHDOG_TICK_SECS,
+    );
+    let idle_usage_secs = parse_positive_u64_env(
+        std::env::var("COLAB_USAGE_POLL_INTERVAL_SECS")
+            .ok()
+            .as_deref(),
+        DEFAULT_USAGE_POLL_INTERVAL_SECS,
+    );
+    compute_watchdog_cadence_config(tick_secs, idle_usage_secs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsagePollCadence {
+    Active30s,
+    Idle60s,
+}
+
+pub(crate) fn determine_usage_poll_cadence<'a, I>(
+    services: I,
+    active_assignments: u32,
+) -> UsagePollCadence
+where
+    I: IntoIterator<Item = &'a ServiceRuntimeState>,
+{
+    if active_assignments > 0
+        || services.into_iter().any(|s| {
+            matches!(
+                s.status,
+                ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Error
+            )
+        })
+    {
+        UsagePollCadence::Active30s
+    } else {
+        UsagePollCadence::Idle60s
+    }
+}
+
+pub(crate) fn should_poll_usage_on_tick(
+    tick_count: u64,
+    cadence: UsagePollCadence,
+    cli_authenticated: Option<bool>,
+    cfg: WatchdogCadenceConfig,
+) -> bool {
+    if tick_count == 0 {
+        return false;
+    }
+    if cli_authenticated == Some(false) {
+        return tick_count.is_multiple_of(cfg.unauth_retry_every_n_ticks);
+    }
+    let interval_ticks = match cadence {
+        UsagePollCadence::Active30s => cfg.active_every_n_ticks,
+        UsagePollCadence::Idle60s => cfg.idle_every_n_ticks,
+    };
+    tick_count.is_multiple_of(interval_ticks.max(1))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TunnelHealthVerdict {
+    Healthy,
+    StillLoading,
+    DeadImmediate(String),
+    ProbeFailed(String),
+}
+
+pub(crate) fn evaluate_tunnel_probe(
+    service: ServiceId,
+    child_exited: Option<String>,
+    health_probe: Option<Result<WorkerHealthEval, String>>,
+) -> TunnelHealthVerdict {
+    if let Some(exit_desc) = child_exited {
+        return TunnelHealthVerdict::DeadImmediate(format!(
+            "SSH tunnel for `{service}` exited unexpectedly ({exit_desc})"
+        ));
+    }
+    match health_probe {
+        Some(Ok(WorkerHealthEval::Ready)) | None => TunnelHealthVerdict::Healthy,
+        Some(Ok(WorkerHealthEval::Loading { .. })) => TunnelHealthVerdict::StillLoading,
+        Some(Ok(WorkerHealthEval::Error(e))) => {
+            TunnelHealthVerdict::DeadImmediate(format!("Remote worker `{service}` reported error: {e}"))
+        }
+        Some(Err(e)) => TunnelHealthVerdict::ProbeFailed(e),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionReconcileAction {
+    MarkDisappeared {
+        service: ServiceId,
+        reason: String,
+    },
+    MarkOrphaned {
+        service: ServiceId,
+        session_name: String,
+        hardware: Option<String>,
+    },
+    NoteErrorVmStillBurning {
+        service: ServiceId,
+        session_name: String,
+    },
+    ClearStaleErrorVmWarning {
+        service: ServiceId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionReconciliationPlan {
+    pub actions: Vec<SessionReconcileAction>,
+    pub external_sessions: Vec<String>,
+}
+
+pub(crate) fn plan_session_reconciliation(
+    services: &HashMap<ServiceId, ServiceRuntimeState>,
+    live_sessions: &[LiveSessionInfo],
+    starting_locked: &[ServiceId],
+) -> SessionReconciliationPlan {
+    let mut actions = Vec::new();
+    let managed_names: Vec<String> = ServiceId::all().iter().map(|s| s.session_name()).collect();
+
+    for svc in ServiceId::all() {
+        if starting_locked.contains(&svc) {
+            continue;
+        }
+        let Some(rt) = services.get(&svc) else {
+            continue;
+        };
+        let sess_name = svc.session_name();
+        let live = live_sessions.iter().find(|s| s.name == sess_name);
+
+        match (rt.status, live) {
+            (ServiceStatus::Stopping, _) | (ServiceStatus::Starting, _) => {}
+            (ServiceStatus::Running, None) => {
+                actions.push(SessionReconcileAction::MarkDisappeared {
+                    service: svc,
+                    reason: format!(
+                        "Remote Colab session `{sess_name}` is no longer active (preempted or stopped externally)."
+                    ),
+                });
+            }
+            (ServiceStatus::Sleeping, Some(s)) => {
+                actions.push(SessionReconcileAction::MarkOrphaned {
+                    service: svc,
+                    session_name: s.name.clone(),
+                    hardware: s.hardware.clone(),
+                });
+            }
+            (ServiceStatus::Error, Some(s)) => {
+                actions.push(SessionReconcileAction::NoteErrorVmStillBurning {
+                    service: svc,
+                    session_name: s.name.clone(),
+                });
+            }
+            (ServiceStatus::Error, None) => {
+                let has_stale_vm_note = rt
+                    .error_message
+                    .as_deref()
+                    .map(|m| {
+                        m.contains("is still running and consuming CU")
+                            || m.contains("is still running and burning CU")
+                            || m.starts_with("Orphaned Colab VM")
+                    })
+                    .unwrap_or(false);
+                if has_stale_vm_note {
+                    actions.push(SessionReconcileAction::ClearStaleErrorVmWarning { service: svc });
+                }
+            }
+            (ServiceStatus::Running, Some(_)) | (ServiceStatus::Sleeping, None) => {}
+        }
+    }
+
+    let external_sessions = live_sessions
+        .iter()
+        .filter(|s| !managed_names.contains(&s.name))
+        .map(|s| {
+            let label = if s.name == "?" {
+                format!("external {}", s.endpoint.as_deref().unwrap_or("?"))
+            } else {
+                s.name.clone()
+            };
+            format!("{} ({})", label, s.hardware.as_deref().unwrap_or("unknown"))
+        })
+        .collect();
+
+    SessionReconciliationPlan {
+        actions,
+        external_sessions,
+    }
+}
+
+pub(crate) fn evaluate_cu_guardrail(
+    snapshot: &UsageSnapshot,
+    daily_limit: Option<f64>,
+    session_limit: Option<f64>,
+) -> Option<String> {
+    if let Some(limit) = daily_limit {
+        if limit > 0.0 && snapshot.daily_cu_spent >= limit {
+            return Some(format!(
+                "Daily CU limit exceeded ({:.2} / {:.2} CU)",
+                snapshot.daily_cu_spent, limit
+            ));
+        }
+    }
+    if let Some(limit) = session_limit {
+        if limit > 0.0 && snapshot.session_cu_spent >= limit {
+            return Some(format!(
+                "Session CU limit exceeded ({:.2} / {:.2} CU)",
+                snapshot.session_cu_spent, limit
+            ));
+        }
+    }
+    None
+}
+
+pub(crate) fn should_reconcile_sessions(
+    has_invoker: bool,
+    cli_auth_after_poll: Option<bool>,
+    tick_count: u64,
+    polled_this_tick: bool,
+    active_assignments: u32,
+    has_running_or_error_service: bool,
+) -> bool {
+    has_invoker
+        && cli_auth_after_poll != Some(false)
+        && (tick_count == 1
+            || has_running_or_error_service
+            || (polled_this_tick && active_assignments > 0))
+}
+
+#[derive(Default)]
+struct WatchdogLoopState {
+    health_fail_counts: HashMap<ServiceId, u8>,
+    last_reconcile_warnings: HashMap<ServiceId, String>,
+    last_external_sessions: Vec<String>,
+}
+
+async fn run_watchdog_tick_with<F, Fut>(
+    state: &Arc<AppState>,
+    tick_count: u64,
+    cadence_cfg: WatchdogCadenceConfig,
+    has_invoker: bool,
+    loop_state: &mut WatchdogLoopState,
+    fetch_sessions: F,
+) -> (bool, bool)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<LiveSessionInfo>, String>>,
+{
+    check_idle_timeouts(state).await;
+    check_running_tunnels(state, &mut loop_state.health_fail_counts).await;
+
+    let has_accounts = !state.list_account_summaries().await.is_empty();
+    let cli_auth = state.cli_authenticated().await;
+
+    let cadence = {
+        let services = state.services.read().await;
+        let active_assignments = state.usage.read().await.active_assignments;
+        determine_usage_poll_cadence(services.values(), active_assignments)
+    };
+
+    let polled_this_tick = (has_invoker || has_accounts)
+        && should_poll_usage_on_tick(
+            tick_count,
+            cadence,
+            if has_accounts { None } else { cli_auth },
+            cadence_cfg,
+        );
+    let polled_snapshot = if polled_this_tick {
+        check_cu_guardrails(state).await
+    } else {
+        None
+    };
+
+    let cli_auth_after_poll = state.cli_authenticated().await;
+    let active_assignments = polled_snapshot
+        .as_ref()
+        .map(|u| u.active_assignments)
+        .unwrap_or(0);
+    let has_running_or_error_service = {
+        let services = state.services.read().await;
+        services
+            .values()
+            .any(|s| matches!(s.status, ServiceStatus::Running | ServiceStatus::Error))
+    };
+    let should_reconcile = should_reconcile_sessions(
+        has_invoker,
+        cli_auth_after_poll,
+        tick_count,
+        polled_this_tick,
+        active_assignments,
+        has_running_or_error_service,
+    );
+
+    if should_reconcile {
+        let live_sessions_res = fetch_sessions().await;
+        reconcile_sessions(
+            state,
+            live_sessions_res,
+            &mut loop_state.last_reconcile_warnings,
+            &mut loop_state.last_external_sessions,
+        )
+        .await;
+    }
+
+    (polled_this_tick, should_reconcile)
+}
+
+pub fn spawn_watchdog(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let cadence_cfg = watchdog_cadence_config_from_env();
+        let mut tick_count: u64 = 0;
+        let mut interval = tokio::time::interval(Duration::from_secs(cadence_cfg.tick_secs));
+        let mut loop_state = WatchdogLoopState::default();
+
+        loop {
+            interval.tick().await;
+            tick_count = tick_count.wrapping_add(1);
+
+            let has_invoker = colab::resolve_colab_invoker().is_some();
+            let state_for_sessions = Arc::clone(&state);
+            run_watchdog_tick_with(
+                &state,
+                tick_count,
+                cadence_cfg,
+                has_invoker,
+                &mut loop_state,
+                || async move { colab::list_sessions_for_state(&state_for_sessions).await },
+            )
+            .await;
+        }
+    });
+}
+
+async fn check_running_tunnels(
+    state: &Arc<AppState>,
+    health_fail_counts: &mut HashMap<ServiceId, u8>,
+) {
+    let mut candidates: Vec<(ServiceId, u16)> = Vec::new();
+    {
+        let services = state.services.read().await;
+        for svc in ServiceId::all() {
+            let Some(rt) = services.get(&svc) else {
+                continue;
+            };
+            let locked = state
+                .start_locks
+                .get(&svc)
+                .map(|l| l.try_lock().is_err())
+                .unwrap_or(false);
+            if rt.status == ServiceStatus::Running && !locked {
+                candidates.push((svc, rt.local_port));
+            } else if !locked {
+                health_fail_counts.remove(&svc);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut exited_map: HashMap<ServiceId, String> = HashMap::new();
+    let mut to_reap: Vec<ManagedChild> = Vec::new();
+    {
+        let mut tunnels = state.tunnels.lock().await;
+        for (svc, _) in &candidates {
+            if let Some(managed) = tunnels.get_mut(svc) {
+                match managed.try_wait() {
+                    Ok(Some(status)) => {
+                        exited_map.insert(*svc, format!("status {status}"));
+                        if let Some(removed) = tunnels.remove(svc) {
+                            to_reap.push(removed);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        exited_map.insert(*svc, format!("wait error: {e}"));
+                        if let Some(removed) = tunnels.remove(svc) {
+                            to_reap.push(removed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for mut child in to_reap {
+        child.kill_group().await;
+    }
+
+    for (svc, local_port) in candidates {
+        let child_exited = exited_map.remove(&svc);
+        let mut probed_resources: Option<VmResources> = None;
+        let health_probe = if child_exited.is_some() {
+            None
+        } else {
+            let url = format!("http://127.0.0.1:{local_port}/health");
+            let probe = match state
+                .http_client
+                .get(&url)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let body = resp.text().await.unwrap_or_default();
+                    if let Ok(health) = serde_json::from_str::<WorkerHealthResponse>(&body) {
+                        probed_resources = colab::extract_vm_resources_from_health(&health);
+                        Ok(colab::evaluate_worker_health(&health))
+                    } else {
+                        Ok(WorkerHealthEval::Ready)
+                    }
+                }
+                Ok(resp) => Err(format!("HTTP {} from /health", resp.status())),
+                Err(e) => Err(e.to_string()),
+            };
+            Some(probe)
+        };
+
+        match evaluate_tunnel_probe(svc, child_exited, health_probe) {
+            TunnelHealthVerdict::Healthy | TunnelHealthVerdict::StillLoading => {
+                health_fail_counts.remove(&svc);
+                let changed = {
+                    let mut services = state.services.write().await;
+                    if let Some(rt) = services.get_mut(&svc) {
+                        if rt.status == ServiceStatus::Running {
+                            let mut updated = false;
+                            if !rt.tunnel_connected {
+                                rt.tunnel_connected = true;
+                                updated = true;
+                            }
+                            if probed_resources.is_some() && rt.resources != probed_resources {
+                                rt.resources = probed_resources;
+                                updated = true;
+                            }
+                            updated
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    state.emit_service_state(svc).await;
+                }
+            }
+            TunnelHealthVerdict::DeadImmediate(reason) => {
+                health_fail_counts.remove(&svc);
+                colab::kill_tunnel(state, svc).await;
+                mark_running_service_error(state, svc, reason).await;
+            }
+            TunnelHealthVerdict::ProbeFailed(err) => {
+                let count = health_fail_counts.entry(svc).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= HEALTH_FAILURE_THRESHOLD {
+                    health_fail_counts.remove(&svc);
+                    colab::kill_tunnel(state, svc).await;
+                    let reason = format!(
+                        "Tunnel or worker `{svc}` failed {HEALTH_FAILURE_THRESHOLD} consecutive /health checks on 127.0.0.1:{local_port}: {err}"
+                    );
+                    mark_running_service_error(state, svc, reason).await;
+                }
+            }
+        }
+    }
+}
+
+async fn mark_running_service_error(state: &Arc<AppState>, svc: ServiceId, reason: String) {
+    let start_locked = state
+        .start_locks
+        .get(&svc)
+        .map(|l| l.try_lock().is_err())
+        .unwrap_or(false);
+    if start_locked {
+        return;
+    }
+
+    let transitioned = {
+        let mut services = state.services.write().await;
+        if let Some(rt) = services.get_mut(&svc) {
+            if rt.status == ServiceStatus::Running {
+                rt.status = ServiceStatus::Error;
+                rt.tunnel_connected = false;
+                rt.error_message = Some(reason.clone());
+                rt.resources = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if transitioned {
+        state
+            .set_boot_stage(
+                svc,
+                BootStage::Error,
+                None,
+                Some(reason.clone()),
+                Some(reason.clone()),
+            )
+            .await;
+        state.push_log(Some(svc), LogLevel::Error, reason).await;
+    }
+}
+
+pub(crate) async fn reconcile_drive_idle_if_no_active_services(state: &Arc<AppState>) {
+    let any_active_now = {
+        let services = state.services.read().await;
+        services
+            .values()
+            .any(|s| matches!(s.status, ServiceStatus::Running | ServiceStatus::Starting))
+    };
+    if !any_active_now && state.drive_mount_lock.try_lock().is_ok() {
+        let current_status = state.get_drive_state().await.drive_status;
+        if matches!(
+            current_status,
+            DriveStatus::Mounted | DriveStatus::Mounting | DriveStatus::AuthRequired
+        ) {
+            state.reset_drive_to_idle().await;
+        }
+    }
+}
+
+async fn reconcile_sessions(
+    state: &Arc<AppState>,
+    live_sessions_res: Result<Vec<LiveSessionInfo>, String>,
+    last_reconcile_warnings: &mut HashMap<ServiceId, String>,
+    last_external_sessions: &mut Vec<String>,
+) {
+    let live_sessions = match live_sessions_res {
+        Ok(s) => s,
+        Err(e) => {
+            if colab::is_usage_auth_error(&e) {
+                state.set_cli_authenticated(Some(false)).await;
+            }
+            state
+                .push_log(
+                    None,
+                    LogLevel::Debug,
+                    format!("Watchdog session reconciliation skipped: {e}"),
+                )
+                .await;
+            return;
+        }
+    };
+
+    crate::machines::ingest_sessions(state, &live_sessions).await;
+
+    let starting_locked: Vec<ServiceId> = ServiceId::all()
+        .into_iter()
+        .filter(|svc| {
+            state
+                .start_locks
+                .get(svc)
+                .map(|l| l.try_lock().is_err())
+                .unwrap_or(false)
+        })
+        .collect();
+    let services_snapshot = state.services.read().await.clone();
+    let plan = plan_session_reconciliation(&services_snapshot, &live_sessions, &starting_locked);
+
+    let action_services: Vec<ServiceId> = plan
+        .actions
+        .iter()
+        .map(|a| match a {
+            SessionReconcileAction::MarkDisappeared { service, .. }
+            | SessionReconcileAction::MarkOrphaned { service, .. }
+            | SessionReconcileAction::NoteErrorVmStillBurning { service, .. }
+            | SessionReconcileAction::ClearStaleErrorVmWarning { service } => *service,
+        })
+        .collect();
+    last_reconcile_warnings.retain(|svc, _| action_services.contains(svc));
+
+    for action in plan.actions {
+        match action {
+            SessionReconcileAction::MarkDisappeared { service, reason } => {
+                colab::kill_tunnel(state, service).await;
+                let start_locked = state
+                    .start_locks
+                    .get(&service)
+                    .map(|l| l.try_lock().is_err())
+                    .unwrap_or(false);
+                if start_locked {
+                    continue;
+                }
+                let transitioned = {
+                    let mut services = state.services.write().await;
+                    if let Some(rt) = services.get_mut(&service) {
+                        if rt.status == ServiceStatus::Running {
+                            rt.status = ServiceStatus::Error;
+                            rt.tunnel_connected = false;
+                            rt.error_message = Some(reason.clone());
+                            rt.resources = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if transitioned {
+                    state
+                        .set_boot_stage(
+                            service,
+                            BootStage::Error,
+                            None,
+                            Some(reason.clone()),
+                            Some(reason.clone()),
+                        )
+                        .await;
+                    state
+                        .push_log(Some(service), LogLevel::Warn, reason)
+                        .await;
+                }
+            }
+            SessionReconcileAction::MarkOrphaned {
+                service,
+                session_name,
+                hardware,
+            } => {
+                let start_locked = state
+                    .start_locks
+                    .get(&service)
+                    .map(|l| l.try_lock().is_err())
+                    .unwrap_or(false);
+                if start_locked {
+                    continue;
+                }
+                let hw_suffix = hardware
+                    .as_deref()
+                    .map(|h| format!(" ({h})"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "Orphaned Colab VM `{session_name}`{hw_suffix} is still running and consuming CU. Start to reattach or Stop to terminate."
+                );
+                let transitioned = {
+                    let mut services = state.services.write().await;
+                    if let Some(rt) = services.get_mut(&service) {
+                        if rt.status == ServiceStatus::Sleeping {
+                            rt.status = ServiceStatus::Error;
+                            rt.tunnel_connected = false;
+                            rt.error_message = Some(msg.clone());
+                            rt.resources = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if transitioned {
+                    state
+                        .set_boot_stage(
+                            service,
+                            BootStage::Error,
+                            None,
+                            Some(msg.clone()),
+                            None,
+                        )
+                        .await;
+                    if last_reconcile_warnings.get(&service) != Some(&msg) {
+                        last_reconcile_warnings.insert(service, msg.clone());
+                        state.push_log(Some(service), LogLevel::Warn, msg).await;
+                    }
+                }
+            }
+            SessionReconcileAction::NoteErrorVmStillBurning {
+                service,
+                session_name,
+            } => {
+                let warn_msg = format!(
+                    "Service `{service}` is in Error state, but remote Colab session `{session_name}` is still running and burning CU (30s guardrail polling active)."
+                );
+                let updated_err = {
+                    let mut services = state.services.write().await;
+                    if let Some(rt) = services.get_mut(&service) {
+                        if rt.status == ServiceStatus::Error {
+                            let needs_note = rt
+                                .error_message
+                                .as_deref()
+                                .map(|m| !m.contains("still running") && !m.contains("burning CU"))
+                                .unwrap_or(true);
+                            if needs_note {
+                                let merged = match rt.error_message.take() {
+                                    Some(existing) if !existing.trim().is_empty() => format!(
+                                        "{existing} (Remote VM `{session_name}` is still running and consuming CU — click Stop to terminate.)"
+                                    ),
+                                    _ => warn_msg.clone(),
+                                };
+                                rt.error_message = Some(merged);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if updated_err {
+                    state.emit_service_state(service).await;
+                }
+                if last_reconcile_warnings.get(&service) != Some(&warn_msg) {
+                    last_reconcile_warnings.insert(service, warn_msg.clone());
+                    state
+                        .push_log(Some(service), LogLevel::Warn, warn_msg)
+                        .await;
+                }
+            }
+            SessionReconcileAction::ClearStaleErrorVmWarning { service } => {
+                let mut reset_to_sleeping = false;
+                let updated = {
+                    let mut services = state.services.write().await;
+                    if let Some(rt) = services.get_mut(&service) {
+                        if rt.status == ServiceStatus::Error {
+                            if let Some(existing) = rt.error_message.clone() {
+                                if existing.starts_with("Orphaned Colab VM")
+                                    || existing.contains("is still running and burning CU")
+                                {
+                                    rt.status = ServiceStatus::Sleeping;
+                                    rt.error_message = None;
+                                    rt.resources = None;
+                                    reset_to_sleeping = true;
+                                    true
+                                } else if let Some(idx) = existing.find(" (Remote VM `") {
+                                    let cleaned = existing[..idx].trim_end().to_string();
+                                    rt.error_message = if cleaned.is_empty() {
+                                        None
+                                    } else {
+                                        Some(cleaned)
+                                    };
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if reset_to_sleeping {
+                    state
+                        .set_boot_stage(service, BootStage::Idle, None, None, None)
+                        .await;
+                }
+                if updated {
+                    state.emit_service_state(service).await;
+                }
+            }
+        }
+    }
+
+    if plan.external_sessions != *last_external_sessions {
+        *last_external_sessions = plan.external_sessions.clone();
+        if !plan.external_sessions.is_empty() {
+            state
+                .push_log(
+                    None,
+                    LogLevel::Info,
+                    format!(
+                        "Active non-dashboard Colab sessions detected: {}",
+                        plan.external_sessions.join(", ")
+                    ),
+                )
+                .await;
+        }
+    }
+
+    reconcile_drive_idle_if_no_active_services(state).await;
+}
+
+async fn check_idle_timeouts(state: &Arc<AppState>) {
+    let cfg = state.config.read().await.clone();
+    let now = Utc::now();
+    let mut to_stop: Vec<(ServiceId, u64)> = Vec::new();
+
+    {
+        let services = state.services.read().await;
+        for svc in ServiceId::all() {
+            let Some(rt) = services.get(&svc) else {
+                continue;
+            };
+            if rt.status != ServiceStatus::Running {
+                continue;
+            }
+            let timeout_mins = cfg
+                .services
+                .get(&svc)
+                .map(|c| c.idle_timeout_minutes)
+                .unwrap_or(15);
+            if timeout_mins == 0 {
+                continue;
+            }
+            let reference = rt.last_activity_at.or(rt.started_at);
+            if let Some(last) = reference {
+                let elapsed_secs = (now - last).num_seconds();
+                if elapsed_secs >= (timeout_mins as i64) * 60 {
+                    to_stop.push((svc, timeout_mins));
+                }
+            }
+        }
+    }
+
+    for (svc, mins) in to_stop {
+        state
+            .push_log(
+                Some(svc),
+                LogLevel::Warn,
+                format!(
+                    "Idle timeout ({mins} min) exceeded for {svc}. Auto-stopping Colab VM to save compute units."
+                ),
+            )
+            .await;
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let _ = colab::stop_service(&st, svc).await;
+        });
+    }
+}
+
+async fn check_cu_guardrails(state: &Arc<AppState>) -> Option<UsageSnapshot> {
+    let has_accounts = !state.list_account_summaries().await.is_empty();
+    if has_accounts {
+        let summaries = match crate::accounts::refresh_all_accounts_usage(state).await {
+            Ok(s) => s,
+            Err(e) => {
+                state
+                    .push_log(
+                        None,
+                        LogLevel::Debug,
+                        format!("Watchdog multi-account usage poll skipped: {e}"),
+                    )
+                    .await;
+                return None;
+            }
+        };
+
+        let (daily_limit, session_limit) = {
+            let cfg = state.config.read().await;
+            (cfg.daily_cu_limit, cfg.session_cu_limit)
+        };
+        let active_id = state.active_account_id().await;
+        let has_managed_vm = {
+            let services = state.services.read().await;
+            services.values().any(|s| {
+                matches!(
+                    s.status,
+                    ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Error
+                )
+            })
+        };
+
+        let mut active_snapshot: Option<UsageSnapshot> = None;
+        let mut kill_reason: Option<String> = None;
+
+        for summary in summaries {
+            let Some(snap) = summary.usage else {
+                continue;
+            };
+            let is_active = active_id.as_deref() == Some(summary.id.as_str());
+            if let Some(reason) = evaluate_cu_guardrail(&snap, daily_limit, session_limit) {
+                let was_triggered = snap.guardrail_triggered;
+                let updated = state
+                    .update_account_guardrail(Some(&summary.id), true, Some(reason.clone()))
+                    .await
+                    .unwrap_or(snap);
+                if is_active {
+                    active_snapshot = Some(updated);
+                    if !was_triggered || has_managed_vm {
+                        kill_reason = Some(reason);
+                    }
+                }
+            } else if snap.guardrail_triggered {
+                let cleared = state
+                    .update_account_guardrail(Some(&summary.id), false, None)
+                    .await
+                    .unwrap_or(snap);
+                if is_active {
+                    active_snapshot = Some(cleared);
+                }
+            } else if is_active {
+                active_snapshot = Some(snap);
+            }
+        }
+
+        if let Some(reason) = kill_reason {
+            state
+                .push_log(
+                    None,
+                    LogLevel::Error,
+                    format!("CU GUARDRAIL ALERT: {reason}. Killing all active Colab VMs!"),
+                )
+                .await;
+            let _ = colab::kill_all_vms(state).await;
+        }
+
+        return active_snapshot;
+    }
+
+    let snapshot = match colab::refresh_usage_internal(state).await {
+        Ok(s) => s,
+        Err(e) => {
+            state
+                .push_log(
+                    None,
+                    LogLevel::Debug,
+                    format!("Watchdog usage poll skipped: {e}"),
+                )
+                .await;
+            return None;
+        }
+    };
+
+    let (daily_limit, session_limit) = {
+        let cfg = state.config.read().await;
+        (cfg.daily_cu_limit, cfg.session_cu_limit)
+    };
+
+    if let Some(reason) = evaluate_cu_guardrail(&snapshot, daily_limit, session_limit) {
+        let has_managed_vm = {
+            let services = state.services.read().await;
+            services.values().any(|s| {
+                matches!(
+                    s.status,
+                    ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Error
+                )
+            })
+        };
+        let (was_triggered, prev_reason, updated_usage) = {
+            let mut usage = state.usage.write().await;
+            let was = usage.guardrail_triggered;
+            let prev = usage.guardrail_reason.clone();
+            usage.guardrail_triggered = true;
+            usage.guardrail_reason = Some(reason.clone());
+            (was, prev, usage.clone())
+        };
+        if !was_triggered || prev_reason.as_deref() != Some(reason.as_str()) {
+            state.emit_usage(&updated_usage).await;
+        }
+        if !was_triggered || has_managed_vm {
+            state
+                .push_log(
+                    None,
+                    LogLevel::Error,
+                    format!("CU GUARDRAIL ALERT: {reason}. Killing all active Colab VMs!"),
+                )
+                .await;
+            crate::notifications::send_system_notification(
+                state,
+                crate::notifications::NotificationEvent::CuGuardrailTriggered {
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+            let _ = colab::kill_all_vms(state).await;
+        }
+        return Some(updated_usage);
+    } else if snapshot.guardrail_triggered {
+        let cleared = {
+            let mut usage = state.usage.write().await;
+            usage.guardrail_triggered = false;
+            usage.guardrail_reason = None;
+            usage.clone()
+        };
+        state.emit_usage(&cleared).await;
+        return Some(cleared);
+    }
+
+    Some(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn cadence_selects_30s_when_active_error_or_assignments_and_60s_when_idle() {
+        let mut services = HashMap::new();
+        for svc in ServiceId::all() {
+            services.insert(svc, ServiceRuntimeState::initial(svc, svc.default_local_port()));
+        }
+
+        // All sleeping + 0 assignments -> Idle60s
+        assert_eq!(
+            determine_usage_poll_cadence(services.values(), 0),
+            UsagePollCadence::Idle60s
+        );
+
+        // Sleeping + active_assignments > 0 -> Active30s
+        assert_eq!(
+            determine_usage_poll_cadence(services.values(), 1),
+            UsagePollCadence::Active30s
+        );
+
+        // Running -> Active30s
+        services.get_mut(&ServiceId::QwenVl).unwrap().status = ServiceStatus::Running;
+        assert_eq!(
+            determine_usage_poll_cadence(services.values(), 0),
+            UsagePollCadence::Active30s
+        );
+
+        // Starting -> Active30s
+        services.get_mut(&ServiceId::QwenVl).unwrap().status = ServiceStatus::Starting;
+        assert_eq!(
+            determine_usage_poll_cadence(services.values(), 0),
+            UsagePollCadence::Active30s
+        );
+
+        // Error -> Active30s (F8 requirement: Error VMs may still be burning CU)
+        services.get_mut(&ServiceId::QwenVl).unwrap().status = ServiceStatus::Error;
+        assert_eq!(
+            determine_usage_poll_cadence(services.values(), 0),
+            UsagePollCadence::Active30s
+        );
+
+        // Stopping -> Idle60s
+        services.get_mut(&ServiceId::QwenVl).unwrap().status = ServiceStatus::Stopping;
+        assert_eq!(
+            determine_usage_poll_cadence(services.values(), 0),
+            UsagePollCadence::Idle60s
+        );
+    }
+
+    #[test]
+    fn should_poll_usage_respects_tick_cadence_and_auth_backoff() {
+        let cfg = compute_watchdog_cadence_config(15, 60);
+        assert_eq!(cfg.active_every_n_ticks, 2);
+        assert_eq!(cfg.idle_every_n_ticks, 4);
+        assert_eq!(cfg.unauth_retry_every_n_ticks, 20);
+
+        assert!(!should_poll_usage_on_tick(0, UsagePollCadence::Active30s, None, cfg));
+        assert!(!should_poll_usage_on_tick(1, UsagePollCadence::Active30s, None, cfg));
+        assert!(should_poll_usage_on_tick(2, UsagePollCadence::Active30s, Some(true), cfg));
+        assert!(should_poll_usage_on_tick(4, UsagePollCadence::Active30s, None, cfg));
+
+        assert!(!should_poll_usage_on_tick(2, UsagePollCadence::Idle60s, None, cfg));
+        assert!(should_poll_usage_on_tick(4, UsagePollCadence::Idle60s, None, cfg));
+        assert!(should_poll_usage_on_tick(8, UsagePollCadence::Idle60s, Some(true), cfg));
+
+        // Unauthenticated backoff -> every 20 ticks (5 min at 15s tick)
+        assert!(!should_poll_usage_on_tick(4, UsagePollCadence::Active30s, Some(false), cfg));
+        assert!(!should_poll_usage_on_tick(10, UsagePollCadence::Idle60s, Some(false), cfg));
+        assert!(should_poll_usage_on_tick(20, UsagePollCadence::Idle60s, Some(false), cfg));
+    }
+
+    #[test]
+    fn watchdog_env_overrides_compute_tick_and_cadence_cleanly() {
+        let fast = compute_watchdog_cadence_config(1, 2);
+        assert_eq!(fast.tick_secs, 1);
+        assert_eq!(fast.idle_every_n_ticks, 2);
+        assert_eq!(fast.active_every_n_ticks, 1);
+
+        let min_fast = compute_watchdog_cadence_config(1, 1);
+        assert_eq!(min_fast.idle_every_n_ticks, 1);
+        assert_eq!(min_fast.active_every_n_ticks, 1);
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_tick = std::env::var_os("COLAB_WATCHDOG_TICK_SECS");
+        let prev_poll = std::env::var_os("COLAB_USAGE_POLL_INTERVAL_SECS");
+
+        std::env::set_var("COLAB_WATCHDOG_TICK_SECS", "2");
+        std::env::set_var("COLAB_USAGE_POLL_INTERVAL_SECS", "8");
+        let parsed = watchdog_cadence_config_from_env();
+
+        std::env::set_var("COLAB_WATCHDOG_TICK_SECS", "0");
+        std::env::set_var("COLAB_USAGE_POLL_INTERVAL_SECS", "invalid");
+        let fallback = watchdog_cadence_config_from_env();
+
+        match prev_tick {
+            Some(v) => std::env::set_var("COLAB_WATCHDOG_TICK_SECS", v),
+            None => std::env::remove_var("COLAB_WATCHDOG_TICK_SECS"),
+        }
+        match prev_poll {
+            Some(v) => std::env::set_var("COLAB_USAGE_POLL_INTERVAL_SECS", v),
+            None => std::env::remove_var("COLAB_USAGE_POLL_INTERVAL_SECS"),
+        }
+
+        assert_eq!(parsed.tick_secs, 2);
+        assert_eq!(parsed.idle_every_n_ticks, 4);
+        assert_eq!(parsed.active_every_n_ticks, 2);
+        assert_eq!(fallback.tick_secs, DEFAULT_WATCHDOG_TICK_SECS);
+        assert_eq!(fallback.idle_every_n_ticks, 4);
+        assert_eq!(fallback.active_every_n_ticks, 2);
+    }
+
+    #[test]
+    fn session_reconciliation_detects_orphaned_error_burning_and_disappeared_vms() {
+        let mut services = HashMap::new();
+        for svc in ServiceId::all() {
+            services.insert(svc, ServiceRuntimeState::initial(svc, svc.default_local_port()));
+        }
+        // QwenVl is Sleeping locally, but live remotely -> Orphaned
+        services.get_mut(&ServiceId::QwenVl).unwrap().status = ServiceStatus::Sleeping;
+        // Flux is Error locally, and live remotely -> Still burning
+        services.get_mut(&ServiceId::Flux).unwrap().status = ServiceStatus::Error;
+        // TtsTr is Running locally, but missing remotely -> Disappeared
+        services.get_mut(&ServiceId::TtsTr).unwrap().status = ServiceStatus::Running;
+
+        let live = vec![
+            LiveSessionInfo {
+                name: "colabdash-qwen_vl".to_string(),
+                endpoint: None,
+                hardware: Some("L4".to_string()),
+                shape: None,
+                variant: None,
+            },
+            LiveSessionInfo {
+                name: "colabdash-flux".to_string(),
+                endpoint: None,
+                hardware: Some("L4".to_string()),
+                shape: None,
+                variant: None,
+            },
+            LiveSessionInfo {
+                name: "my-manual-notebook".to_string(),
+                endpoint: None,
+                hardware: Some("T4".to_string()),
+                shape: None,
+                variant: None,
+            },
+        ];
+
+        let plan = plan_session_reconciliation(&services, &live, &[]);
+        assert_eq!(plan.actions.len(), 3);
+        assert!(plan.actions.contains(&SessionReconcileAction::MarkOrphaned {
+            service: ServiceId::QwenVl,
+            session_name: "colabdash-qwen_vl".to_string(),
+            hardware: Some("L4".to_string()),
+        }));
+        assert!(plan
+            .actions
+            .contains(&SessionReconcileAction::NoteErrorVmStillBurning {
+                service: ServiceId::Flux,
+                session_name: "colabdash-flux".to_string(),
+            }));
+        assert!(plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SessionReconcileAction::MarkDisappeared { service: ServiceId::TtsTr, .. })));
+        assert_eq!(plan.external_sessions, vec!["my-manual-notebook (T4)"]);
+
+        // Starting-locked service must never be marked disappeared
+        let plan_locked = plan_session_reconciliation(&services, &live, &[ServiceId::TtsTr]);
+        assert!(!plan_locked
+            .actions
+            .iter()
+            .any(|a| matches!(a, SessionReconcileAction::MarkDisappeared { service: ServiceId::TtsTr, .. })));
+    }
+
+    #[test]
+    fn tunnel_probe_verdict_handles_exited_child_loading_error_and_failures() {
+        assert!(matches!(
+            evaluate_tunnel_probe(
+                ServiceId::QwenVl,
+                Some("status exit status: 1".to_string()),
+                None
+            ),
+            TunnelHealthVerdict::DeadImmediate(_)
+        ));
+        assert_eq!(
+            evaluate_tunnel_probe(ServiceId::QwenVl, None, Some(Ok(WorkerHealthEval::Ready))),
+            TunnelHealthVerdict::Healthy
+        );
+        assert_eq!(
+            evaluate_tunnel_probe(
+                ServiceId::QwenVl,
+                None,
+                Some(Ok(WorkerHealthEval::Loading {
+                    stage: BootStage::LoadingModel,
+                    percent: Some(50.0),
+                    detail: None,
+                }))
+            ),
+            TunnelHealthVerdict::StillLoading
+        );
+        assert!(matches!(
+            evaluate_tunnel_probe(
+                ServiceId::QwenVl,
+                None,
+                Some(Ok(WorkerHealthEval::Error("CUDA OOM".to_string())))
+            ),
+            TunnelHealthVerdict::DeadImmediate(_)
+        ));
+        assert_eq!(
+            evaluate_tunnel_probe(
+                ServiceId::QwenVl,
+                None,
+                Some(Err("connection refused".to_string()))
+            ),
+            TunnelHealthVerdict::ProbeFailed("connection refused".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watchdog_tunnel_monitor_marks_dead_managed_child_and_dead_health_as_error() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+
+        let state = AppState::new(AppConfig::default());
+        let mut fail_counts: HashMap<ServiceId, u8> = HashMap::new();
+
+        // 1. Exited ManagedChild immediately marks Running service as Error + reaps tunnel
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "exit 1"]);
+        crate::state::configure_process_group(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        {
+            let mut tunnels = state.tunnels.lock().await;
+            tunnels.insert(ServiceId::QwenVl, ManagedChild::new(child));
+        }
+        {
+            let mut services = state.services.write().await;
+            let rt = services.get_mut(&ServiceId::QwenVl).unwrap();
+            rt.status = ServiceStatus::Running;
+            rt.tunnel_connected = true;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        check_running_tunnels(&state, &mut fail_counts).await;
+        {
+            let services = state.services.read().await;
+            let rt = services.get(&ServiceId::QwenVl).unwrap();
+            assert_eq!(rt.status, ServiceStatus::Error);
+            assert!(!rt.tunnel_connected);
+        }
+        assert!(!state.tunnels.lock().await.contains_key(&ServiceId::QwenVl));
+
+        // 2. Mock /health transitioning from 200 ok -> closed port requires 2 consecutive failures
+        let app = Router::new().route(
+            "/health",
+            get(|| async {
+                Json(json!({"status": "ok", "loaded": true, "stage": "ready", "percent": 100.0}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        {
+            let mut services = state.services.write().await;
+            let rt = services.get_mut(&ServiceId::Flux).unwrap();
+            rt.status = ServiceStatus::Running;
+            rt.tunnel_connected = true;
+            rt.local_port = port;
+        }
+        check_running_tunnels(&state, &mut fail_counts).await;
+        assert_eq!(
+            state.services.read().await.get(&ServiceId::Flux).unwrap().status,
+            ServiceStatus::Running
+        );
+
+        server.abort();
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        {
+            let mut services = state.services.write().await;
+            services.get_mut(&ServiceId::Flux).unwrap().local_port = dead_port;
+        }
+
+        // Failure #1 -> stays Running
+        check_running_tunnels(&state, &mut fail_counts).await;
+        assert_eq!(
+            state.services.read().await.get(&ServiceId::Flux).unwrap().status,
+            ServiceStatus::Running
+        );
+        assert_eq!(fail_counts.get(&ServiceId::Flux), Some(&1));
+
+        // Failure #2 -> transitions to Error + tunnel_connected = false
+        check_running_tunnels(&state, &mut fail_counts).await;
+        let rt_flux = state.services.read().await.get(&ServiceId::Flux).unwrap().clone();
+        assert_eq!(rt_flux.status, ServiceStatus::Error);
+        assert!(!rt_flux.tunnel_connected);
+        assert!(!fail_counts.contains_key(&ServiceId::Flux));
+    }
+
+    #[test]
+    fn cu_guardrail_triggers_on_daily_and_session_limits() {
+        let snap = UsageSnapshot {
+            daily_cu_spent: 10.0,
+            session_cu_spent: 4.0,
+            ..Default::default()
+        };
+
+        assert_eq!(evaluate_cu_guardrail(&snap, None, None), None);
+        assert_eq!(evaluate_cu_guardrail(&snap, Some(0.0), Some(0.0)), None);
+        assert_eq!(evaluate_cu_guardrail(&snap, Some(15.0), Some(5.0)), None);
+
+        let daily_hit = evaluate_cu_guardrail(&snap, Some(10.0), Some(10.0)).unwrap();
+        assert!(daily_hit.contains("Daily CU limit exceeded"));
+
+        let session_hit = evaluate_cu_guardrail(&snap, Some(20.0), Some(4.0)).unwrap();
+        assert!(session_hit.contains("Session CU limit exceeded"));
+    }
+
+    #[tokio::test]
+    async fn watchdog_multi_account_polls_without_cli_and_isolates_guardrail() {
+        use crate::accounts::{
+            AccountRecord, AccountsStore, AuthorizedUserCredentials, ACCOUNTS_TEST_ENV_LOCK,
+        };
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::{Form, Json, Router};
+        use serde_json::json;
+        use std::sync::Mutex as StdMutex;
+
+        let _env_guard = ACCOUNTS_TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!("colab-wd-multi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bal_a = Arc::new(StdMutex::new(20.0_f64));
+        let bal_b = Arc::new(StdMutex::new(50.0_f64));
+        let ba_ccu = Arc::clone(&bal_a);
+        let bb_ccu = Arc::clone(&bal_b);
+
+        let app = Router::new()
+            .route(
+                "/token",
+                post(|Form(params): Form<HashMap<String, String>>| async move {
+                    let rt = params.get("refresh_token").map(String::as_str).unwrap_or("");
+                    let tok = if rt == "ref_a" { "mock-wd-a" } else { "mock-wd-b" };
+                    (
+                        StatusCode::OK,
+                        Json(json!({"access_token": tok, "expires_in": 3600, "token_type": "Bearer"})),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/tun/m/ccu-info",
+                get(move |headers: HeaderMap| {
+                    let ba = Arc::clone(&ba_ccu);
+                    let bb = Arc::clone(&bb_ccu);
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let bal = if auth.contains("mock-wd-a") {
+                            *ba.lock().unwrap()
+                        } else {
+                            *bb.lock().unwrap()
+                        };
+                        (
+                            StatusCode::OK,
+                            format!(
+                                ")]}}'\n{{\"currentBalance\":{bal},\"consumptionRateHourly\":1.5,\"assignmentsCount\":1}}"
+                            ),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let tok_url = format!("{base}/token");
+        let prev_tok = std::env::var_os("OAUTH_TOKEN_URL");
+        let prev_api = std::env::var_os("COLAB_API_BASE_URL");
+        std::env::set_var("OAUTH_TOKEN_URL", &tok_url);
+        std::env::set_var("COLAB_API_BASE_URL", &base);
+
+        let mut store = AccountsStore::load_from_dir(root.clone());
+        store.accounts = vec![
+            AccountRecord {
+                id: "acc_a".to_string(),
+                email: "a@example.com".to_string(),
+                label: "A".to_string(),
+                added_at: "2026-11-28T00:00:00Z".to_string(),
+                last_usage: None,
+            },
+            AccountRecord {
+                id: "acc_b".to_string(),
+                email: "b@example.com".to_string(),
+                label: "B".to_string(),
+                added_at: "2026-11-28T00:00:00Z".to_string(),
+                last_usage: None,
+            },
+        ];
+        store.active_account_id = Some("acc_a".to_string());
+        store.save().unwrap();
+        store
+            .write_authorized_user(
+                "acc_a",
+                &AuthorizedUserCredentials {
+                    cred_type: "authorized_user".to_string(),
+                    client_id: "c".to_string(),
+                    client_secret: "s".to_string(),
+                    refresh_token: "ref_a".to_string(),
+                    token: None,
+                    token_uri: None,
+                    scopes: None,
+                    expiry: None,
+                    account: None,
+                    universe_domain: None,
+                },
+            )
+            .unwrap();
+        store
+            .write_authorized_user(
+                "acc_b",
+                &AuthorizedUserCredentials {
+                    cred_type: "authorized_user".to_string(),
+                    client_id: "c".to_string(),
+                    client_secret: "s".to_string(),
+                    refresh_token: "ref_b".to_string(),
+                    token: None,
+                    token_uri: None,
+                    scopes: None,
+                    expiry: None,
+                    account: None,
+                    universe_domain: None,
+                },
+            )
+            .unwrap();
+
+        let cfg = AppConfig {
+            daily_cu_limit: Some(2.0),
+            ..Default::default()
+        };
+        let state = AppState::new_with_accounts(cfg, store);
+
+        // Initial poll establishes baselines 20.0 and 50.0
+        let s1 = check_cu_guardrails(&state).await.unwrap();
+        assert_eq!(s1.balance_cu, Some(20.0));
+        assert!(!s1.guardrail_triggered);
+
+        // Drop acc_a by 2.5 (triggers guardrail) and acc_b by 0.5 (stays untriggered)
+        *bal_a.lock().unwrap() = 17.5;
+        *bal_b.lock().unwrap() = 49.5;
+        let s2 = check_cu_guardrails(&state).await.unwrap();
+        assert!(s2.guardrail_triggered);
+
+        let usage_map = state.usage_by_account.read().await;
+        assert!(usage_map.get("acc_a").unwrap().guardrail_triggered);
+        assert!(!usage_map.get("acc_b").unwrap().guardrail_triggered);
+        drop(usage_map);
+
+        match prev_tok {
+            Some(v) => std::env::set_var("OAUTH_TOKEN_URL", v),
+            None => std::env::remove_var("OAUTH_TOKEN_URL"),
+        }
+        match prev_api {
+            Some(v) => std::env::set_var("COLAB_API_BASE_URL", v),
+            None => std::env::remove_var("COLAB_API_BASE_URL"),
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reconcile_drive_idle_preserves_configured_when_enabled_and_respects_lock() {
+        let state_enabled = AppState::new(AppConfig {
+            use_drive_cache: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            state_enabled.get_drive_state().await.drive_status,
+            DriveStatus::Configured
+        );
+        state_enabled
+            .set_drive_state(DriveStatus::Mounted, None, None, None)
+            .await;
+
+        // While mount lock is held, reconcile skips resetting
+        {
+            let _mount_guard = state_enabled.drive_mount_lock.lock().await;
+            reconcile_drive_idle_if_no_active_services(&state_enabled).await;
+            assert_eq!(
+                state_enabled.get_drive_state().await.drive_status,
+                DriveStatus::Mounted
+            );
+        }
+
+        // Once lock is released and no services are active, Mounted resets to Configured
+        reconcile_drive_idle_if_no_active_services(&state_enabled).await;
+        assert_eq!(
+            state_enabled.get_drive_state().await.drive_status,
+            DriveStatus::Configured
+        );
+
+        // When use_drive_cache is false, Mounted resets to Disabled
+        let state_disabled = AppState::new(AppConfig {
+            use_drive_cache: false,
+            ..Default::default()
+        });
+        state_disabled
+            .set_drive_state(DriveStatus::Mounted, None, None, None)
+            .await;
+        reconcile_drive_idle_if_no_active_services(&state_disabled).await;
+        assert_eq!(
+            state_disabled.get_drive_state().await.drive_status,
+            DriveStatus::Disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn check_running_tunnels_updates_resources_and_error_clears_resources() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+
+        let mock_app = Router::new().route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "loaded": true,
+                    "resources": {
+                        "gpu_name": "NVIDIA H100 80GB HBM3",
+                        "gpu_model": "NVIDIA H100 80GB HBM3",
+                        "vram_used_mb": 24576.0,
+                        "vram_total_mb": 81920.0,
+                        "ram_used_mb": 32768.0,
+                        "ram_total_mb": 131072.0,
+                        "disk_used_gb": 50.0,
+                        "disk_total_gb": 240.0,
+                        "cpu_cores": 64
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let state = AppState::new(AppConfig::default());
+        {
+            let mut svcs = state.services.write().await;
+            let rt = svcs.get_mut(&ServiceId::QwenVl).unwrap();
+            rt.status = ServiceStatus::Running;
+            rt.tunnel_connected = true;
+            rt.local_port = port;
+            rt.resources = None;
+        }
+
+        let mut fail_counts = HashMap::new();
+        check_running_tunnels(&state, &mut fail_counts).await;
+
+        {
+            let svcs = state.services.read().await;
+            let res = svcs[&ServiceId::QwenVl]
+                .resources
+                .as_ref()
+                .expect("watchdog should populate resources from /health");
+            assert_eq!(res.gpu_model.as_deref(), Some("NVIDIA H100 80GB HBM3"));
+            assert_eq!(res.vram_total_mb, Some(81920.0));
+            assert_eq!(res.cpu_cores, Some(64));
+        }
+
+        mark_running_service_error(&state, ServiceId::QwenVl, "tunnel died".to_string()).await;
+        {
+            let svcs = state.services.read().await;
+            assert_eq!(svcs[&ServiceId::QwenVl].status, ServiceStatus::Error);
+            assert_eq!(svcs[&ServiceId::QwenVl].resources, None);
+        }
+
+        server.abort();
+    }
+
+    #[test]
+    fn should_reconcile_runs_for_running_or_error_service_even_without_usage_poll() {
+        assert!(should_reconcile_sessions(true, None, 1, false, 0, false));
+        assert!(should_reconcile_sessions(true, Some(true), 2, false, 0, true));
+        assert!(!should_reconcile_sessions(true, Some(true), 2, false, 0, false));
+        assert!(should_reconcile_sessions(true, Some(true), 2, true, 1, false));
+        assert!(!should_reconcile_sessions(true, Some(false), 2, false, 0, true));
+        assert!(!should_reconcile_sessions(false, Some(true), 1, true, 1, true));
+    }
+
+    #[tokio::test]
+    async fn watchdog_tick_reconciles_disappeared_running_service_and_clears_resources_without_usage_poll() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+
+        let mock_app = Router::new().route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "loaded": true,
+                    "resources": {
+                        "gpu_name": "NVIDIA A100-SXM4-80GB",
+                        "gpu_model": "NVIDIA A100-SXM4-80GB",
+                        "vram_used_mb": 24576.0,
+                        "vram_total_mb": 81920.0,
+                        "ram_used_mb": 16384.0,
+                        "ram_total_mb": 85504.0,
+                        "disk_used_gb": 40.0,
+                        "disk_total_gb": 235.7,
+                        "cpu_cores": 12
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let state = AppState::new(AppConfig::default());
+        {
+            let mut svcs = state.services.write().await;
+            let rt = svcs.get_mut(&ServiceId::QwenVl).unwrap();
+            rt.status = ServiceStatus::Running;
+            rt.tunnel_connected = true;
+            rt.local_port = port;
+            rt.resources = Some(VmResources {
+                gpu_name: Some("NVIDIA A100-SXM4-80GB".to_string()),
+                gpu_model: Some("NVIDIA A100-SXM4-80GB".to_string()),
+                vram_used_mb: Some(24576.0),
+                vram_total_mb: Some(81920.0),
+                vram_used_gb: Some(24.0),
+                vram_total_gb: Some(80.0),
+                ram_used_mb: Some(16384.0),
+                ram_total_mb: Some(85504.0),
+                ram_used_gb: Some(16.0),
+                ram_total_gb: Some(83.5),
+                disk_used_gb: Some(40.0),
+                disk_total_gb: Some(235.7),
+                cpu_cores: Some(12),
+            });
+        }
+
+        let cadence_cfg = compute_watchdog_cadence_config(1, 60);
+        let mut loop_state = WatchdogLoopState::default();
+        let mut sessions_fetched = false;
+
+        // Tick 2: active_every_n_ticks == 30 so polled_this_tick is false,
+        // yet reconcile_sessions must still run for the Running service.
+        let (polled, reconciled) = run_watchdog_tick_with(
+            &state,
+            2,
+            cadence_cfg,
+            true,
+            &mut loop_state,
+            || {
+                sessions_fetched = true;
+                async { Ok(Vec::new()) }
+            },
+        )
+        .await;
+
+        assert!(!polled);
+        assert!(reconciled);
+        assert!(sessions_fetched);
+
+        {
+            let svcs = state.services.read().await;
+            let rt = &svcs[&ServiceId::QwenVl];
+            assert_eq!(rt.status, ServiceStatus::Error);
+            assert!(!rt.tunnel_connected);
+            assert_eq!(rt.resources, None);
+            assert!(rt
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer active"));
+        }
+
+        server.abort();
+    }
+
+    #[test]
+    fn plan_reconciliation_clears_stale_vm_burning_warning_when_session_gone() {
+        let mut services = HashMap::new();
+        let mut flux = ServiceRuntimeState::initial(ServiceId::Flux, 18002);
+        flux.status = ServiceStatus::Error;
+        flux.error_message = Some(
+            "Remote worker `flux` failed: torchao mismatch (Remote VM `colabdash-flux` is still running and consuming CU — click Stop to terminate.)".to_string(),
+        );
+        services.insert(ServiceId::Flux, flux);
+        services.insert(
+            ServiceId::QwenVl,
+            ServiceRuntimeState::initial(ServiceId::QwenVl, 18001),
+        );
+        services.insert(
+            ServiceId::TtsTr,
+            ServiceRuntimeState::initial(ServiceId::TtsTr, 18003),
+        );
+
+        let plan = plan_session_reconciliation(&services, &[], &[]);
+        assert_eq!(
+            plan.actions,
+            vec![SessionReconcileAction::ClearStaleErrorVmWarning {
+                service: ServiceId::Flux
+            }]
+        );
+    }
+}

@@ -1,0 +1,2207 @@
+use crate::accounts::{
+    AccountRecord, AccountsStore, CachedAccessToken, ColabAccountContext, PendingOAuthSession,
+};
+use crate::chats::ChatStore;
+use crate::config::{load_merged_catalog, AppConfig, ModelEntry, ServiceId};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::Arc;
+use tauri::Emitter;
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, watch, Mutex, RwLock};
+
+pub fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0).kill_on_drop(true);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP).kill_on_drop(true);
+    }
+}
+
+pub fn configure_detached_session(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.kill_on_drop(true);
+        // setsid() creates a new session (pgid == pid) AND detaches /dev/tty so
+        // open("/dev/tty") returns ENXIO and colab_cli falls back to piped stdin.
+        // Do NOT call cmd.process_group(0) here because setpgid(0, 0) makes the
+        // child a process-group leader and causes setsid() to fail with EPERM.
+        unsafe {
+            cmd.pre_exec(|| {
+                extern "C" {
+                    fn setsid() -> std::os::raw::c_int;
+                }
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        configure_process_group(cmd);
+    }
+}
+
+pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
+
+pub fn parse_positive_u64_env(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+pub fn upstream_timeout_secs() -> u64 {
+    parse_positive_u64_env(
+        std::env::var("COLAB_UPSTREAM_TIMEOUT_SECS").ok().as_deref(),
+        DEFAULT_UPSTREAM_TIMEOUT_SECS,
+    )
+}
+
+const MAX_SIGNAL_PGIDS: usize = 128;
+static SIGNAL_SAFE_PGIDS: [AtomicI32; MAX_SIGNAL_PGIDS] =
+    [const { AtomicI32::new(0) }; MAX_SIGNAL_PGIDS];
+
+pub fn register_signal_pgid(pid: u32) {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    if pgid <= 1 {
+        return;
+    }
+    for slot in &SIGNAL_SAFE_PGIDS {
+        if slot.load(Ordering::Acquire) == pgid {
+            return;
+        }
+    }
+    for slot in &SIGNAL_SAFE_PGIDS {
+        if slot
+            .compare_exchange(0, pgid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+pub fn unregister_signal_pgid(pid: u32) {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    if pgid <= 1 {
+        return;
+    }
+    for slot in &SIGNAL_SAFE_PGIDS {
+        let _ = slot.compare_exchange(pgid, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+pub extern "C" fn signal_safe_term_child_groups(_sig: std::os::raw::c_int) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        const SIGTERM: std::os::raw::c_int = 15;
+        for slot in &SIGNAL_SAFE_PGIDS {
+            let pgid = slot.load(Ordering::Acquire);
+            if pgid > 1 {
+                unsafe {
+                    kill(-pgid, SIGTERM);
+                }
+            }
+        }
+    }
+}
+
+pub fn register_pgid_in_registry(registry: &Arc<std::sync::Mutex<HashSet<u32>>>, pid: u32) {
+    register_signal_pgid(pid);
+    match registry.lock() {
+        Ok(mut guard) => {
+            guard.insert(pid);
+        }
+        Err(poisoned) => {
+            poisoned.into_inner().insert(pid);
+        }
+    }
+}
+
+pub fn unregister_pgid_in_registry(registry: &Arc<std::sync::Mutex<HashSet<u32>>>, pid: u32) {
+    unregister_signal_pgid(pid);
+    match registry.lock() {
+        Ok(mut guard) => {
+            guard.remove(&pid);
+        }
+        Err(poisoned) => {
+            poisoned.into_inner().remove(&pid);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_unix_pgid(pid: u32, sig: std::os::raw::c_int) -> Result<(), std::io::Error> {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pid out of i32 range",
+        ));
+    };
+    if pgid <= 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to signal pgid <= 1",
+        ));
+    }
+    extern "C" {
+        fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+    let rc = unsafe { kill(-pgid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn is_process_group_alive_unix(pid: u32) -> bool {
+    match kill_unix_pgid(pid, 0) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+pub fn kill_process_group_sync(pid: u32) {
+    #[cfg(unix)]
+    {
+        const SIGKILL: std::os::raw::c_int = 9;
+        let _ = kill_unix_pgid(pid, SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+pub async fn kill_child_group(child: &mut Child, pid: Option<u32>) {
+    if let Some(p) = pid.or_else(|| child.id()) {
+        #[cfg(unix)]
+        {
+            const SIGTERM: std::os::raw::c_int = 15;
+            const SIGKILL: std::os::raw::c_int = 9;
+            let _ = kill_unix_pgid(p, SIGTERM);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = kill_unix_pgid(p, SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            kill_process_group_sync(p);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+pub struct ManagedChild {
+    pub child: Child,
+    pid: Option<u32>,
+    pgid_registry: Option<Arc<std::sync::Mutex<HashSet<u32>>>>,
+}
+
+impl ManagedChild {
+    pub fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            pgid_registry: None,
+        }
+    }
+
+    pub fn new_tracked(child: Child, registry: Arc<std::sync::Mutex<HashSet<u32>>>) -> Self {
+        let pid = child.id();
+        if let Some(p) = pid {
+            register_pgid_in_registry(&registry, p);
+        }
+        Self {
+            child,
+            pid,
+            pgid_registry: Some(registry),
+        }
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.pid.or_else(|| self.child.id())
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let res = self.child.try_wait()?;
+        if res.is_some() {
+            if let Some(p) = self.pid.take() {
+                kill_process_group_sync(p);
+                if let Some(reg) = &self.pgid_registry {
+                    unregister_pgid_in_registry(reg, p);
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    pub async fn kill_group(&mut self) {
+        let pid = self.pid.take().or_else(|| self.child.id());
+        kill_child_group(&mut self.child, pid).await;
+        if let (Some(p), Some(reg)) = (pid, &self.pgid_registry) {
+            unregister_pgid_in_registry(reg, p);
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_group_sync(pid);
+            if let Some(reg) = &self.pgid_registry {
+                unregister_pgid_in_registry(reg, pid);
+            }
+        }
+    }
+}
+
+pub const MAX_LOG_ENTRIES: usize = 1000;
+pub const MAX_MCP_RECORDS: usize = 200;
+pub const BOOT_STAGE_TOTAL: u8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCallStatus {
+    PendingApproval,
+    Running,
+    Completed,
+    Rejected,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpCallRecord {
+    pub id: String,
+    pub timestamp: String,
+    pub client_name: String,
+    pub tool_name: String,
+    pub target_service: Option<ServiceId>,
+    pub model_id: Option<String>,
+    pub gpu: Option<String>,
+    pub status: McpCallStatus,
+    pub arguments_preview: String,
+    pub result_preview: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub replay_recipe: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectionInfo {
+    pub enabled: bool,
+    pub require_approval: bool,
+    pub port: u16,
+    pub http_url: String,
+    pub stdio_command: String,
+    pub stdio_args: Vec<String>,
+    pub config_snippet_json: String,
+    pub tools_count: usize,
+}
+
+#[derive(Default)]
+pub struct ManagedHttpServers {
+    pub api_port: Option<u16>,
+    pub api_includes_mcp: bool,
+    pub api_shutdown: Option<oneshot::Sender<()>>,
+    pub api_task: Option<tokio::task::JoinHandle<()>>,
+    pub mcp_port: Option<u16>,
+    pub mcp_shutdown: Option<oneshot::Sender<()>>,
+    pub mcp_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStatus {
+    Sleeping,
+    Starting,
+    Running,
+    Stopping,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootStage {
+    Idle,
+    ProvisioningVm,
+    MountingDrive,
+    UploadingWorker,
+    InstallingDeps,
+    DownloadingModel,
+    LoadingModel,
+    OpeningTunnel,
+    HealthCheck,
+    Ready,
+    Error,
+}
+
+impl BootStage {
+    pub fn stage_index(self) -> u8 {
+        match self {
+            BootStage::Idle => 0,
+            BootStage::ProvisioningVm => 1,
+            BootStage::MountingDrive => 2,
+            BootStage::UploadingWorker => 3,
+            BootStage::InstallingDeps => 4,
+            BootStage::DownloadingModel => 5,
+            BootStage::LoadingModel => 6,
+            BootStage::OpeningTunnel => 7,
+            BootStage::HealthCheck => 8,
+            BootStage::Ready => 8,
+            BootStage::Error => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceBootProgress {
+    pub stage: BootStage,
+    pub stage_index: u8,
+    pub stage_total: u8,
+    pub percent: Option<f32>,
+    pub detail: Option<String>,
+    pub last_log_line: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl Default for ServiceBootProgress {
+    fn default() -> Self {
+        Self {
+            stage: BootStage::Idle,
+            stage_index: 0,
+            stage_total: BOOT_STAGE_TOTAL,
+            percent: None,
+            detail: None,
+            last_log_line: None,
+            updated_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VmResources {
+    pub gpu_name: Option<String>,
+    pub gpu_model: Option<String>,
+    pub vram_used_mb: Option<f64>,
+    pub vram_total_mb: Option<f64>,
+    pub vram_used_gb: Option<f64>,
+    pub vram_total_gb: Option<f64>,
+    pub ram_used_mb: Option<f64>,
+    pub ram_total_mb: Option<f64>,
+    pub ram_used_gb: Option<f64>,
+    pub ram_total_gb: Option<f64>,
+    pub disk_used_gb: Option<f64>,
+    pub disk_total_gb: Option<f64>,
+    pub cpu_cores: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceRuntimeState {
+    pub service: ServiceId,
+    pub status: ServiceStatus,
+    pub session_name: String,
+    pub active_model_id: Option<String>,
+    pub local_port: u16,
+    pub started_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<DateTime<Utc>>,
+    pub error_message: Option<String>,
+    pub tunnel_connected: bool,
+    pub progress: ServiceBootProgress,
+    #[serde(default)]
+    pub resources: Option<VmResources>,
+}
+
+impl ServiceRuntimeState {
+    pub fn initial(service: ServiceId, local_port: u16) -> Self {
+        Self {
+            service,
+            status: ServiceStatus::Sleeping,
+            session_name: service.session_name(),
+            active_model_id: None,
+            local_port,
+            started_at: None,
+            last_activity_at: None,
+            error_message: None,
+            tunnel_connected: false,
+            progress: ServiceBootProgress::default(),
+            resources: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    pub balance_cu: Option<f64>,
+    pub usage_rate_per_hour: Option<f64>,
+    pub active_assignments: u32,
+    pub session_cu_spent: f64,
+    pub daily_cu_spent: f64,
+    pub daily_date: String,
+    pub last_updated_at: Option<DateTime<Utc>>,
+    pub guardrail_triggered: bool,
+    pub guardrail_reason: Option<String>,
+    pub raw_output: Option<String>,
+    #[serde(default)]
+    pub last_refreshed_at: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColabAccountSummary {
+    pub id: String,
+    pub email: String,
+    pub label: String,
+    pub added_at: String,
+    pub is_active: bool,
+    #[serde(default)]
+    pub usage: Option<UsageSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthPendingInfo {
+    pub auth_url: String,
+    pub state: String,
+    pub redirect_uri: String,
+}
+
+impl Default for UsageSnapshot {
+    fn default() -> Self {
+        Self {
+            balance_cu: None,
+            usage_rate_per_hour: None,
+            active_assignments: 0,
+            session_cu_spent: 0.0,
+            daily_cu_spent: 0.0,
+            daily_date: Utc::now().format("%Y-%m-%d").to_string(),
+            last_updated_at: None,
+            guardrail_triggered: false,
+            guardrail_reason: None,
+            raw_output: None,
+            last_refreshed_at: None,
+            account_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColabSetupStatus {
+    pub cli_found: bool,
+    pub cli_path: Option<String>,
+    pub cli_version: Option<String>,
+    pub authenticated: bool,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub accounts_count: usize,
+    #[serde(default)]
+    pub use_drive_cache: bool,
+    #[serde(default)]
+    pub drive_status: DriveStatus,
+    #[serde(default)]
+    pub drive_cache_path: String,
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveStatus {
+    #[default]
+    Disabled,
+    Configured,
+    Mounting,
+    AuthRequired,
+    Mounted,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriveConnectionState {
+    pub drive_status: DriveStatus,
+    pub drive_auth_url: Option<String>,
+    pub drive_error: Option<String>,
+    pub drive_cache_path: String,
+    #[serde(default)]
+    pub drive_account_email: Option<String>,
+    #[serde(default)]
+    pub drive_used_gb: Option<f64>,
+    #[serde(default)]
+    pub drive_total_gb: Option<f64>,
+    #[serde(default)]
+    pub drive_cache_used_gb: Option<f64>,
+    #[serde(default)]
+    pub drive_persistent_configured: bool,
+}
+
+impl DriveConnectionState {
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            drive_status: if config.use_drive_cache {
+                DriveStatus::Configured
+            } else {
+                DriveStatus::Disabled
+            },
+            drive_auth_url: None,
+            drive_error: None,
+            drive_cache_path: config.drive_cache_path.clone(),
+            drive_account_email: None,
+            drive_used_gb: None,
+            drive_total_gb: None,
+            drive_cache_used_gb: None,
+            drive_persistent_configured: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: u64,
+    pub timestamp: DateTime<Utc>,
+    pub service: Option<ServiceId>,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardState {
+    pub config: AppConfig,
+    pub services: HashMap<ServiceId, ServiceRuntimeState>,
+    pub usage: UsageSnapshot,
+    pub catalog: Vec<ModelEntry>,
+    pub api_base_url: String,
+    pub openai_base_url: String,
+    pub anthropic_base_url: String,
+    pub drive_status: DriveStatus,
+    pub drive_auth_url: Option<String>,
+    pub drive_error: Option<String>,
+    pub drive_cache_path: String,
+    #[serde(default)]
+    pub accounts: Vec<ColabAccountSummary>,
+    #[serde(default)]
+    pub active_account_id: Option<String>,
+}
+
+pub struct AppState {
+    pub config: RwLock<AppConfig>,
+    pub services: RwLock<HashMap<ServiceId, ServiceRuntimeState>>,
+    pub usage: RwLock<UsageSnapshot>,
+    pub usage_refresh_lock: Mutex<()>,
+    cli_authenticated: RwLock<Option<bool>>,
+    pub drive: RwLock<DriveConnectionState>,
+    pub drive_mount_lock: Arc<Mutex<()>>,
+    pub drive_auth_tx: Mutex<Option<(Option<ServiceId>, oneshot::Sender<bool>)>>,
+    pub logs: RwLock<VecDeque<LogEntry>>,
+    pub mcp_activity: RwLock<VecDeque<McpCallRecord>>,
+    pub mcp_pending_approvals: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    pub chats: Mutex<ChatStore>,
+    pub images: Mutex<crate::images::ImageStore>,
+    pub tunnels: Mutex<HashMap<ServiceId, ManagedChild>>,
+    pub child_pgids: Arc<std::sync::Mutex<HashSet<u32>>>,
+    shutdown_cleanup_lock: std::sync::Mutex<()>,
+    pub http_servers: Mutex<ManagedHttpServers>,
+    pub start_locks: HashMap<ServiceId, Arc<Mutex<()>>>,
+    pub assign_lock: Mutex<()>,
+    pub service_cancel_tx: HashMap<ServiceId, watch::Sender<u64>>,
+    pub http_client: reqwest::Client,
+    app_handle: RwLock<Option<tauri::AppHandle>>,
+    log_seq: AtomicU64,
+    last_known_balance: Mutex<Option<f64>>,
+    pub accounts: RwLock<AccountsStore>,
+    pub usage_by_account: RwLock<HashMap<String, UsageSnapshot>>,
+    last_known_balance_by_account: Mutex<HashMap<String, Option<f64>>>,
+    pub pending_oauth: Mutex<Option<PendingOAuthSession>>,
+    pub account_token_cache: Mutex<HashMap<String, CachedAccessToken>>,
+    pub switch_account_lock: Mutex<()>,
+    pub usage_history: crate::usage_history::UsageHistoryStore,
+    pub machines: Mutex<crate::machines::MachinesCache>,
+    pub machine_probe_lock: Mutex<()>,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig) -> Arc<Self> {
+        Self::new_with_accounts(config, AccountsStore::empty())
+    }
+
+    pub fn new_with_accounts(config: AppConfig, accounts_store: AccountsStore) -> Arc<Self> {
+        let mut services = HashMap::new();
+        let mut start_locks = HashMap::new();
+        let mut service_cancel_tx = HashMap::new();
+        for svc in ServiceId::all() {
+            let port = config
+                .services
+                .get(&svc)
+                .map(|c| c.local_port)
+                .unwrap_or_else(|| svc.default_local_port());
+            services.insert(svc, ServiceRuntimeState::initial(svc, port));
+            start_locks.insert(svc, Arc::new(Mutex::new(())));
+            let (cancel_tx, _) = watch::channel(0u64);
+            service_cancel_tx.insert(svc, cancel_tx);
+        }
+
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let mut usage_by_account = HashMap::new();
+        let mut last_known_balance_by_account = HashMap::new();
+        for acct in &accounts_store.accounts {
+            if let Some(mut snap) = acct.last_usage.clone() {
+                snap.account_id = Some(acct.id.clone());
+                snap.session_cu_spent = 0.0;
+                if snap.daily_date != today {
+                    snap.daily_date = today.clone();
+                    snap.daily_cu_spent = 0.0;
+                    snap.guardrail_triggered = false;
+                    snap.guardrail_reason = None;
+                }
+                last_known_balance_by_account.insert(acct.id.clone(), snap.balance_cu);
+                usage_by_account.insert(acct.id.clone(), snap);
+            }
+        }
+
+        let initial_usage = accounts_store
+            .active_account_id
+            .as_ref()
+            .and_then(|id| {
+                usage_by_account.get(id).cloned().or_else(|| {
+                    Some(UsageSnapshot {
+                        account_id: Some(id.clone()),
+                        ..Default::default()
+                    })
+                })
+            })
+            .unwrap_or_default();
+
+        let usage_history = crate::usage_history::UsageHistoryStore::new(
+            accounts_store.root_dir().map(|r| r.join("usage_history")),
+        );
+        let initial_drive = DriveConnectionState::from_config(&config);
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(upstream_timeout_secs()))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("failed to build reqwest client");
+
+        Arc::new(Self {
+            config: RwLock::new(config),
+            services: RwLock::new(services),
+            usage: RwLock::new(initial_usage),
+            usage_refresh_lock: Mutex::new(()),
+            cli_authenticated: RwLock::new(None),
+            drive: RwLock::new(initial_drive),
+            drive_mount_lock: Arc::new(Mutex::new(())),
+            drive_auth_tx: Mutex::new(None),
+            logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
+            mcp_activity: RwLock::new(VecDeque::with_capacity(MAX_MCP_RECORDS)),
+            mcp_pending_approvals: Mutex::new(HashMap::new()),
+            chats: Mutex::new(ChatStore::load()),
+            images: Mutex::new(crate::images::ImageStore::load()),
+            tunnels: Mutex::new(HashMap::new()),
+            child_pgids: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            shutdown_cleanup_lock: std::sync::Mutex::new(()),
+            http_servers: Mutex::new(ManagedHttpServers::default()),
+            start_locks,
+            assign_lock: Mutex::new(()),
+            service_cancel_tx,
+            http_client,
+            app_handle: RwLock::new(None),
+            log_seq: AtomicU64::new(1),
+            last_known_balance: Mutex::new(None),
+            accounts: RwLock::new(accounts_store),
+            usage_by_account: RwLock::new(usage_by_account),
+            last_known_balance_by_account: Mutex::new(last_known_balance_by_account),
+            pending_oauth: Mutex::new(None),
+            account_token_cache: Mutex::new(HashMap::new()),
+            switch_account_lock: Mutex::new(()),
+            usage_history,
+            machines: Mutex::new(crate::machines::MachinesCache::default()),
+            machine_probe_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn register_child_pgid(&self, pid: Option<u32>) {
+        if let Some(p) = pid {
+            register_pgid_in_registry(&self.child_pgids, p);
+        }
+    }
+
+    pub fn unregister_child_pgid(&self, pid: Option<u32>) {
+        if let Some(p) = pid {
+            unregister_pgid_in_registry(&self.child_pgids, p);
+        }
+    }
+
+    pub fn kill_all_child_groups_sync(&self) {
+        let _cleanup_guard = match self.shutdown_cleanup_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut pgids: Vec<u32> = match self.child_pgids.lock() {
+            Ok(mut guard) => guard.drain().collect(),
+            Err(poisoned) => poisoned.into_inner().drain().collect(),
+        };
+        for &pid in &pgids {
+            unregister_signal_pgid(pid);
+        }
+
+        if let Ok(tunnels) = self.tunnels.try_lock() {
+            for managed in tunnels.values() {
+                if let Some(pid) = managed.id() {
+                    if !pgids.contains(&pid) {
+                        pgids.push(pid);
+                    }
+                }
+            }
+        }
+
+        if !pgids.is_empty() {
+            #[cfg(unix)]
+            {
+                const SIGTERM: std::os::raw::c_int = 15;
+                for &pid in &pgids {
+                    let _ = kill_unix_pgid(pid, SIGTERM);
+                }
+
+                for _ in 0..10 {
+                    if let Ok(mut tunnels) = self.tunnels.try_lock() {
+                        for managed in tunnels.values_mut() {
+                            let _ = managed.child.try_wait();
+                        }
+                    }
+                    if pgids.iter().all(|&pid| !is_process_group_alive_unix(pid)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+
+                for &pid in &pgids {
+                    if is_process_group_alive_unix(pid) {
+                        kill_process_group_sync(pid);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                for &pid in &pgids {
+                    kill_process_group_sync(pid);
+                }
+            }
+        }
+
+        if let Ok(mut tunnels) = self.tunnels.try_lock() {
+            for (_, mut managed) in tunnels.drain() {
+                let _ = managed.child.try_wait();
+                managed.pid = None;
+            }
+        }
+    }
+
+    pub async fn upsert_mcp_record(&self, record: McpCallRecord) {
+        {
+            let mut list = self.mcp_activity.write().await;
+            if let Some(existing) = list.iter_mut().find(|r| r.id == record.id) {
+                *existing = record.clone();
+            } else {
+                if list.len() >= MAX_MCP_RECORDS {
+                    list.pop_front();
+                }
+                list.push_back(record.clone());
+            }
+        }
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("mcp-activity-updated", &record);
+        }
+    }
+
+    pub async fn get_mcp_activity(&self, limit: Option<usize>) -> Vec<McpCallRecord> {
+        let list = self.mcp_activity.read().await;
+        let mut out: Vec<McpCallRecord> = list.iter().cloned().collect();
+        out.reverse(); // Most recent first
+        if let Some(lim) = limit {
+            out.truncate(lim);
+        }
+        out
+    }
+
+    pub async fn clear_mcp_activity(&self) {
+        let mut list = self.mcp_activity.write().await;
+        list.retain(|r| r.status == McpCallStatus::PendingApproval || r.status == McpCallStatus::Running);
+    }
+
+    pub async fn register_mcp_approval(&self, call_id: String) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        let mut map = self.mcp_pending_approvals.lock().await;
+        map.insert(call_id, tx);
+        rx
+    }
+
+    pub async fn resolve_mcp_approval(
+        &self,
+        call_id: &str,
+        approve: bool,
+        reason: Option<String>,
+    ) -> Result<McpCallRecord, String> {
+        let tx = {
+            let mut map = self.mcp_pending_approvals.lock().await;
+            map.remove(call_id)
+        };
+        if let Some(sender) = tx {
+            let decision = if approve {
+                Ok(())
+            } else {
+                Err(reason.clone().unwrap_or_else(|| "Rejected by user".to_string()))
+            };
+            let _ = sender.send(decision);
+        }
+
+        let updated = {
+            let mut list = self.mcp_activity.write().await;
+            let rec = list
+                .iter_mut()
+                .find(|r| r.id == call_id)
+                .ok_or_else(|| format!("MCP call `{call_id}` not found."))?;
+            if !approve {
+                rec.status = McpCallStatus::Rejected;
+                rec.error = Some(reason.unwrap_or_else(|| "Rejected by user".to_string()));
+            } else if rec.status == McpCallStatus::PendingApproval {
+                rec.status = McpCallStatus::Running;
+            }
+            rec.clone()
+        };
+
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("mcp-activity-updated", &updated);
+        }
+        Ok(updated)
+    }
+
+    pub async fn get_mcp_connection_info(&self) -> McpConnectionInfo {
+        let cfg = self.config.read().await;
+        let http_url = format!("http://127.0.0.1:{}/mcp", cfg.mcp_port);
+        let exe_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "colab-dashboard".to_string());
+        let snippet = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "colab-dashboard": {
+                    "command": exe_path,
+                    "args": ["--mcp"]
+                }
+            }
+        }))
+        .unwrap_or_default();
+
+        McpConnectionInfo {
+            enabled: cfg.mcp_enabled,
+            require_approval: cfg.mcp_require_approval,
+            port: cfg.mcp_port,
+            http_url,
+            stdio_command: exe_path,
+            stdio_args: vec!["--mcp".to_string()],
+            config_snippet_json: snippet,
+            tools_count: 10,
+        }
+    }
+
+    pub async fn set_app_handle(&self, handle: tauri::AppHandle) {
+        let mut guard = self.app_handle.write().await;
+        *guard = Some(handle);
+    }
+
+    pub async fn emit_service_state(&self, service: ServiceId) {
+        let payload = {
+            let services = self.services.read().await;
+            services.get(&service).cloned()
+        };
+        if let (Some(rt), Some(handle)) = (payload, self.app_handle.read().await.as_ref()) {
+            let _ = handle.emit("service-state-changed", rt);
+        }
+    }
+
+    pub async fn emit_usage(&self, snapshot: &UsageSnapshot) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("usage-updated", snapshot);
+        }
+    }
+
+    pub async fn emit_machines(&self, machines: &[crate::machines::MachineInfo]) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("machines-updated", machines);
+        }
+    }
+
+    async fn record_usage_history(
+        &self,
+        account_id: Option<&str>,
+        balance_cu: Option<f64>,
+        usage_rate_per_hour: Option<f64>,
+        active_assignments: u32,
+    ) {
+        if balance_cu.is_none() && usage_rate_per_hour.is_none() {
+            return;
+        }
+        self.usage_history
+            .record(
+                account_id,
+                crate::usage_history::UsageSample {
+                    ts: Utc::now(),
+                    balance_cu,
+                    rate_per_hour: usage_rate_per_hour,
+                    active_assignments,
+                },
+            )
+            .await;
+    }
+
+    pub async fn emit_notification(&self, payload: &crate::notifications::NotificationPayload) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("system-notification", payload);
+        }
+    }
+
+    pub async fn emit_accounts(&self, accounts: &[ColabAccountSummary]) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("accounts-updated", accounts);
+        }
+    }
+
+    pub async fn emit_accounts_snapshot(&self) {
+        let summaries = self.list_account_summaries().await;
+        self.emit_accounts(&summaries).await;
+    }
+
+    pub async fn cli_authenticated(&self) -> Option<bool> {
+        *self.cli_authenticated.read().await
+    }
+
+    pub async fn set_cli_authenticated(&self, authed: Option<bool>) {
+        *self.cli_authenticated.write().await = authed;
+    }
+
+    async fn active_account_email(&self) -> Option<String> {
+        let store = self.accounts.read().await;
+        let active_id = store.active_account_id.as_deref();
+        store
+            .accounts
+            .iter()
+            .find(|a| active_id == Some(a.id.as_str()))
+            .or_else(|| store.accounts.first())
+            .map(|a| a.email.clone())
+    }
+
+    pub async fn active_rclone_config_path(&self) -> PathBuf {
+        let store = self.accounts.read().await;
+        if let Some(active_id) = store.active_account_id.as_deref() {
+            if let Some(dir) = store.account_dir(active_id) {
+                return dir.join("rclone.conf");
+            }
+        }
+        let base_dir = store
+            .root_dir()
+            .map(PathBuf::from)
+            .unwrap_or_else(AppConfig::app_config_dir);
+        base_dir.join("drive-rclone.conf")
+    }
+
+    pub async fn get_drive_state(&self) -> DriveConnectionState {
+        let email = self.active_account_email().await;
+        let persistent = self.active_rclone_config_path().await.is_file();
+        let mut snap = self.drive.read().await.clone();
+        snap.drive_account_email = email;
+        snap.drive_persistent_configured = persistent;
+        snap
+    }
+
+    pub async fn idle_drive_status(&self) -> DriveStatus {
+        if self.config.read().await.use_drive_cache {
+            DriveStatus::Configured
+        } else {
+            DriveStatus::Disabled
+        }
+    }
+
+    pub async fn reset_drive_to_idle(&self) -> DriveConnectionState {
+        let target = self.idle_drive_status().await;
+        self.set_drive_state(target, None, None, None).await
+    }
+
+    pub async fn set_drive_state(
+        &self,
+        status: DriveStatus,
+        auth_url: Option<String>,
+        error: Option<String>,
+        cache_path: Option<String>,
+    ) -> DriveConnectionState {
+        let email = self.active_account_email().await;
+        let persistent = self.active_rclone_config_path().await.is_file();
+        let snapshot = {
+            let mut drive = self.drive.write().await;
+            drive.drive_status = status;
+            drive.drive_auth_url = auth_url;
+            drive.drive_error = error;
+            drive.drive_account_email = email;
+            drive.drive_persistent_configured = persistent;
+            if let Some(path) = cache_path {
+                drive.drive_cache_path = path;
+            }
+            drive.clone()
+        };
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("drive-state-changed", &snapshot);
+        }
+        snapshot
+    }
+
+    pub async fn set_drive_storage(
+        &self,
+        used_gb: Option<f64>,
+        total_gb: Option<f64>,
+        cache_used_gb: Option<f64>,
+    ) -> DriveConnectionState {
+        let email = self.active_account_email().await;
+        let snapshot = {
+            let mut drive = self.drive.write().await;
+            drive.drive_account_email = email;
+            drive.drive_used_gb = used_gb;
+            drive.drive_total_gb = total_gb;
+            drive.drive_cache_used_gb = cache_used_gb;
+            drive.clone()
+        };
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("drive-state-changed", &snapshot);
+        }
+        snapshot
+    }
+
+    pub async fn register_pending_drive_auth(
+        &self,
+        owner: Option<ServiceId>,
+        tx: oneshot::Sender<bool>,
+    ) {
+        *self.drive_auth_tx.lock().await = Some((owner, tx));
+    }
+
+    pub async fn take_pending_drive_auth(&self) -> Option<oneshot::Sender<bool>> {
+        self.drive_auth_tx.lock().await.take().map(|(_, tx)| tx)
+    }
+
+    pub async fn cancel_pending_drive_auth(&self) -> bool {
+        if let Some((_, tx)) = self.drive_auth_tx.lock().await.take() {
+            let _ = tx.send(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn cancel_pending_drive_auth_for_service(&self, service: ServiceId) -> bool {
+        let mut guard = self.drive_auth_tx.lock().await;
+        if matches!(guard.as_ref(), Some((Some(owner), _)) if *owner == service) {
+            if let Some((_, tx)) = guard.take() {
+                let _ = tx.send(false);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn subscribe_service_cancel(&self, service: ServiceId) -> watch::Receiver<u64> {
+        self.service_cancel_tx
+            .get(&service)
+            .expect("all ServiceId variants initialized in service_cancel_tx")
+            .subscribe()
+    }
+
+    pub fn notify_service_cancel(&self, service: ServiceId) {
+        if let Some(tx) = self.service_cancel_tx.get(&service) {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    pub async fn set_boot_stage(
+        &self,
+        service: ServiceId,
+        stage: BootStage,
+        percent: Option<f32>,
+        detail: Option<String>,
+        last_log_line: Option<String>,
+    ) {
+        let updated = {
+            let mut services = self.services.write().await;
+            if let Some(rt) = services.get_mut(&service) {
+                let stage_index = if stage == BootStage::Error {
+                    rt.progress.stage_index
+                } else {
+                    stage.stage_index()
+                };
+                rt.progress.stage = stage;
+                rt.progress.stage_index = stage_index;
+                rt.progress.stage_total = BOOT_STAGE_TOTAL;
+                rt.progress.percent = percent;
+                if detail.is_some() {
+                    rt.progress.detail = detail;
+                } else if matches!(stage, BootStage::Idle | BootStage::Ready) {
+                    rt.progress.detail = None;
+                }
+                if let Some(line) = last_log_line {
+                    rt.progress.last_log_line = Some(line);
+                } else if stage == BootStage::Idle {
+                    rt.progress.last_log_line = None;
+                }
+                rt.progress.updated_at = Some(Utc::now().to_rfc3339());
+                Some(rt.clone())
+            } else {
+                None
+            }
+        };
+
+        if let (Some(rt), Some(handle)) = (updated, self.app_handle.read().await.as_ref()) {
+            let _ = handle.emit("service-state-changed", rt);
+        }
+    }
+
+    pub async fn update_service_resources(
+        &self,
+        service: ServiceId,
+        resources: Option<VmResources>,
+    ) {
+        let updated = {
+            let mut services = self.services.write().await;
+            if let Some(rt) = services.get_mut(&service) {
+                if rt.status == ServiceStatus::Running && rt.resources != resources {
+                    rt.resources = resources;
+                    Some(rt.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let (Some(rt), Some(handle)) = (updated, self.app_handle.read().await.as_ref()) {
+            let _ = handle.emit("service-state-changed", rt);
+        }
+    }
+
+    pub async fn apply_parsed_progress(
+        &self,
+        service: ServiceId,
+        stage: Option<BootStage>,
+        percent: Option<f32>,
+        detail: Option<String>,
+        raw_line: &str,
+    ) {
+        let updated = {
+            let mut services = self.services.write().await;
+            if let Some(rt) = services.get_mut(&service) {
+                if let Some(st) = stage {
+                    rt.progress.stage = st;
+                    if st != BootStage::Error {
+                        rt.progress.stage_index = st.stage_index();
+                    }
+                    rt.progress.stage_total = BOOT_STAGE_TOTAL;
+                }
+                if let Some(pct) = percent {
+                    rt.progress.percent = Some(pct.clamp(0.0, 100.0));
+                }
+                if detail.is_some() {
+                    rt.progress.detail = detail;
+                }
+                if !raw_line.trim().is_empty() {
+                    rt.progress.last_log_line = Some(raw_line.trim().to_string());
+                }
+                rt.progress.updated_at = Some(Utc::now().to_rfc3339());
+                Some(rt.clone())
+            } else {
+                None
+            }
+        };
+
+        if let (Some(rt), Some(handle)) = (updated, self.app_handle.read().await.as_ref()) {
+            let _ = handle.emit("service-state-changed", rt);
+        }
+    }
+
+    pub async fn push_log(
+        &self,
+        service: Option<ServiceId>,
+        level: LogLevel,
+        message: impl Into<String>,
+    ) {
+        let msg = message.into();
+        let entry = LogEntry {
+            id: self.log_seq.fetch_add(1, Ordering::Relaxed),
+            timestamp: Utc::now(),
+            service,
+            level,
+            message: msg,
+        };
+        {
+            let mut logs = self.logs.write().await;
+            if logs.len() >= MAX_LOG_ENTRIES {
+                logs.pop_front();
+            }
+            logs.push_back(entry.clone());
+        }
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("log-appended", &entry);
+        }
+    }
+
+    pub async fn get_logs(&self, service_filter: Option<ServiceId>, limit: Option<usize>) -> Vec<LogEntry> {
+        let logs = self.logs.read().await;
+        let filtered: Vec<LogEntry> = logs
+            .iter()
+            .filter(|entry| match service_filter {
+                Some(svc) => entry.service == Some(svc),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if let Some(lim) = limit {
+            if filtered.len() > lim {
+                return filtered[filtered.len() - lim..].to_vec();
+            }
+        }
+        filtered
+    }
+
+    pub async fn clear_logs(&self, service_filter: Option<ServiceId>) {
+        let mut logs = self.logs.write().await;
+        match service_filter {
+            None => logs.clear(),
+            Some(svc) => logs.retain(|e| e.service != Some(svc)),
+        }
+    }
+
+    pub async fn touch_activity(&self, service: ServiceId) {
+        let mut services = self.services.write().await;
+        if let Some(rt) = services.get_mut(&service) {
+            rt.last_activity_at = Some(Utc::now());
+        }
+    }
+
+    pub async fn record_usage_sample(
+        &self,
+        balance_cu: Option<f64>,
+        usage_rate_per_hour: Option<f64>,
+        active_assignments: u32,
+        raw_output: String,
+    ) -> UsageSnapshot {
+        self.record_usage_sample_for_account(
+            None,
+            balance_cu,
+            usage_rate_per_hour,
+            active_assignments,
+            raw_output,
+        )
+        .await
+    }
+
+    pub async fn record_usage_sample_for_account(
+        &self,
+        account_id: Option<&str>,
+        balance_cu: Option<f64>,
+        usage_rate_per_hour: Option<f64>,
+        active_assignments: u32,
+        raw_output: String,
+    ) -> UsageSnapshot {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let now = Utc::now();
+
+        let known_account = match account_id {
+            Some(id) => self.accounts.read().await.accounts.iter().any(|a| a.id == id),
+            None => true,
+        };
+        if known_account {
+            self.record_usage_history(account_id, balance_cu, usage_rate_per_hour, active_assignments)
+                .await;
+        }
+
+        let Some(acc_id) = account_id else {
+            let mut last_bal = self.last_known_balance.lock().await;
+            let snapshot = {
+                let mut usage = self.usage.write().await;
+
+                if usage.daily_date != today {
+                    usage.daily_date = today;
+                    usage.daily_cu_spent = 0.0;
+                    usage.guardrail_triggered = false;
+                    usage.guardrail_reason = None;
+                }
+
+                if let (Some(prev), Some(curr)) = (*last_bal, balance_cu) {
+                    if prev > curr {
+                        let delta = prev - curr;
+                        usage.session_cu_spent += delta;
+                        usage.daily_cu_spent += delta;
+                    }
+                }
+                if balance_cu.is_some() {
+                    *last_bal = balance_cu;
+                }
+
+                usage.balance_cu = balance_cu;
+                usage.usage_rate_per_hour = usage_rate_per_hour;
+                usage.active_assignments = active_assignments;
+                usage.last_updated_at = Some(now);
+                usage.last_refreshed_at = Some(now.to_rfc3339());
+                usage.raw_output = Some(raw_output);
+                usage.clone()
+            };
+
+            self.emit_usage(&snapshot).await;
+            return snapshot;
+        };
+
+        let exists = {
+            let guard = self.accounts.read().await;
+            guard.accounts.iter().any(|a| a.id == acc_id)
+        };
+        if !exists {
+            return UsageSnapshot::default();
+        }
+
+        let snapshot = {
+            let mut last_map = self.last_known_balance_by_account.lock().await;
+            let prev_opt = last_map.get(acc_id).copied().flatten();
+            let mut usage_map = self.usage_by_account.write().await;
+            let entry = usage_map
+                .entry(acc_id.to_string())
+                .or_insert_with(|| UsageSnapshot {
+                    account_id: Some(acc_id.to_string()),
+                    ..Default::default()
+                });
+
+            if entry.daily_date != today {
+                entry.daily_date = today;
+                entry.daily_cu_spent = 0.0;
+                entry.guardrail_triggered = false;
+                entry.guardrail_reason = None;
+            }
+
+            if let (Some(prev), Some(curr)) = (prev_opt, balance_cu) {
+                if prev > curr {
+                    let delta = prev - curr;
+                    entry.session_cu_spent += delta;
+                    entry.daily_cu_spent += delta;
+                }
+            }
+            if balance_cu.is_some() {
+                last_map.insert(acc_id.to_string(), balance_cu);
+            }
+
+            entry.account_id = Some(acc_id.to_string());
+            entry.balance_cu = balance_cu;
+            entry.usage_rate_per_hour = usage_rate_per_hour;
+            entry.active_assignments = active_assignments;
+            entry.last_updated_at = Some(now);
+            entry.last_refreshed_at = Some(now.to_rfc3339());
+            entry.raw_output = Some(raw_output);
+            entry.clone()
+        };
+
+        let is_active = {
+            let mut guard = self.accounts.write().await;
+            if let Some(rec) = guard.accounts.iter_mut().find(|a| a.id == acc_id) {
+                rec.last_usage = Some(snapshot.clone());
+            }
+            let active = guard.active_account_id.as_deref() == Some(acc_id);
+            if active {
+                let mut usage = self.usage.write().await;
+                *usage = snapshot.clone();
+            }
+            active
+        };
+
+        if is_active {
+            self.emit_usage(&snapshot).await;
+        }
+        self.emit_accounts_snapshot().await;
+        snapshot
+    }
+
+    pub async fn update_account_guardrail(
+        &self,
+        account_id: Option<&str>,
+        triggered: bool,
+        reason: Option<String>,
+    ) -> Option<UsageSnapshot> {
+        let Some(acc_id) = account_id else {
+            let (changed, snap) = {
+                let mut usage = self.usage.write().await;
+                let changed =
+                    usage.guardrail_triggered != triggered || usage.guardrail_reason != reason;
+                usage.guardrail_triggered = triggered;
+                usage.guardrail_reason = reason;
+                (changed, usage.clone())
+            };
+            if changed {
+                self.emit_usage(&snap).await;
+            }
+            return Some(snap);
+        };
+
+        let (changed, snap_opt) = {
+            let mut usage_map = self.usage_by_account.write().await;
+            if let Some(entry) = usage_map.get_mut(acc_id) {
+                let changed =
+                    entry.guardrail_triggered != triggered || entry.guardrail_reason != reason;
+                entry.guardrail_triggered = triggered;
+                entry.guardrail_reason = reason;
+                (changed, Some(entry.clone()))
+            } else {
+                (false, None)
+            }
+        };
+
+        let snap = snap_opt?;
+        let is_active = {
+            let mut guard = self.accounts.write().await;
+            if let Some(rec) = guard.accounts.iter_mut().find(|a| a.id == acc_id) {
+                rec.last_usage = Some(snap.clone());
+            }
+            let active = guard.active_account_id.as_deref() == Some(acc_id);
+            if active {
+                let mut usage = self.usage.write().await;
+                *usage = snap.clone();
+            }
+            active
+        };
+
+        if is_active && changed {
+            self.emit_usage(&snap).await;
+        }
+        if changed {
+            self.emit_accounts_snapshot().await;
+        }
+        Some(snap)
+    }
+
+    pub async fn active_account_id(&self) -> Option<String> {
+        self.accounts.read().await.active_account_id.clone()
+    }
+
+    pub async fn active_account_context(&self) -> Option<ColabAccountContext> {
+        let guard = self.accounts.read().await;
+        let id = guard.active_account_id.as_deref()?;
+        guard.account_context(id)
+    }
+
+    pub async fn list_account_summaries(&self) -> Vec<ColabAccountSummary> {
+        let guard = self.accounts.read().await;
+        let usage_map = self.usage_by_account.read().await;
+        guard
+            .accounts
+            .iter()
+            .map(|acct| ColabAccountSummary {
+                id: acct.id.clone(),
+                email: acct.email.clone(),
+                label: acct.label.clone(),
+                added_at: acct.added_at.clone(),
+                is_active: guard.active_account_id.as_deref() == Some(acct.id.as_str()),
+                usage: usage_map
+                    .get(&acct.id)
+                    .cloned()
+                    .or_else(|| acct.last_usage.clone()),
+            })
+            .collect()
+    }
+
+    pub async fn active_service_names(&self) -> Vec<ServiceId> {
+        let mut active = Vec::new();
+        {
+            let services = self.services.read().await;
+            for svc in ServiceId::all() {
+                if let Some(rt) = services.get(&svc) {
+                    if matches!(
+                        rt.status,
+                        ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Stopping
+                    ) {
+                        active.push(svc);
+                    }
+                }
+            }
+        }
+        {
+            let tunnels = self.tunnels.lock().await;
+            for svc in tunnels.keys() {
+                if !active.contains(svc) {
+                    active.push(*svc);
+                }
+            }
+        }
+        active
+    }
+
+    pub async fn reconcile_state_on_account_switch(&self, new_active_id: Option<String>) {
+        self.cancel_pending_drive_auth().await;
+        self.reset_drive_to_idle().await;
+        self.set_cli_authenticated(None).await;
+
+        let mut reset_services = Vec::new();
+        {
+            let mut services = self.services.write().await;
+            for svc in ServiceId::all() {
+                if let Some(rt) = services.get_mut(&svc) {
+                    if rt.status == ServiceStatus::Error {
+                        rt.status = ServiceStatus::Sleeping;
+                        rt.tunnel_connected = false;
+                        rt.error_message = None;
+                        rt.progress = ServiceBootProgress::default();
+                        rt.resources = None;
+                        reset_services.push(svc);
+                    }
+                }
+            }
+        }
+        for svc in reset_services {
+            self.emit_service_state(svc).await;
+        }
+
+        let new_usage = match new_active_id.as_deref() {
+            Some(id) => {
+                let map = self.usage_by_account.read().await;
+                map.get(id).cloned().unwrap_or_else(|| UsageSnapshot {
+                    account_id: Some(id.to_string()),
+                    ..Default::default()
+                })
+            }
+            None => {
+                *self.last_known_balance.lock().await = None;
+                UsageSnapshot::default()
+            }
+        };
+        {
+            let mut usage = self.usage.write().await;
+            *usage = new_usage.clone();
+        }
+        self.emit_usage(&new_usage).await;
+        self.emit_accounts_snapshot().await;
+    }
+
+    pub async fn upsert_account_record(
+        &self,
+        record: AccountRecord,
+        set_active: bool,
+    ) -> Result<ColabAccountSummary, String> {
+        let (target_id, was_none_and_activated) = {
+            let mut guard = self.accounts.write().await;
+            let email_lower = record.email.trim().to_ascii_lowercase();
+            let existing_idx = guard
+                .accounts
+                .iter()
+                .position(|a| a.id == record.id || a.email.to_ascii_lowercase() == email_lower);
+
+            let id = if let Some(idx) = existing_idx {
+                let existing = &mut guard.accounts[idx];
+                existing.email = record.email.trim().to_string();
+                if !record.label.trim().is_empty() {
+                    existing.label = record.label.trim().to_string();
+                }
+                existing.id.clone()
+            } else {
+                guard.accounts.push(record.clone());
+                record.id.clone()
+            };
+
+            let prev_active = guard.active_account_id.clone();
+            if set_active || guard.active_account_id.is_none() {
+                guard.active_account_id = Some(id.clone());
+            }
+            guard.save()?;
+            let activated = prev_active.is_none() && guard.active_account_id.as_deref() == Some(id.as_str());
+            (id, activated)
+        };
+
+        if was_none_and_activated {
+            *self.last_known_balance.lock().await = None;
+            let snap = {
+                let map = self.usage_by_account.read().await;
+                map.get(&target_id).cloned().unwrap_or_else(|| UsageSnapshot {
+                    account_id: Some(target_id.clone()),
+                    ..Default::default()
+                })
+            };
+            {
+                let mut usage = self.usage.write().await;
+                *usage = snap.clone();
+            }
+            self.emit_usage(&snap).await;
+        }
+
+        self.emit_accounts_snapshot().await;
+        self.list_account_summaries()
+            .await
+            .into_iter()
+            .find(|a| a.id == target_id)
+            .ok_or_else(|| format!("Failed to retrieve upserted account `{target_id}`"))
+    }
+
+    pub async fn remove_account_state(
+        &self,
+        account_id: &str,
+    ) -> Result<(Option<String>, Option<PathBuf>), String> {
+        let (was_active, active_running) = {
+            let guard = self.accounts.read().await;
+            if !guard.accounts.iter().any(|a| a.id == account_id) {
+                return Err(format!("Account `{account_id}` not found."));
+            }
+            (
+                guard.active_account_id.as_deref() == Some(account_id),
+                self.active_service_names().await,
+            )
+        };
+
+        if was_active && !active_running.is_empty() {
+            let names: Vec<&str> = active_running.iter().map(|s| s.as_str()).collect();
+            return Err(format!(
+                "Cannot remove the active account while services are active ({}). Stop active services first.",
+                names.join(", ")
+            ));
+        }
+
+        let (new_active, dir_to_remove) = {
+            let mut guard = self.accounts.write().await;
+            let idx = guard
+                .accounts
+                .iter()
+                .position(|a| a.id == account_id)
+                .ok_or_else(|| format!("Account `{account_id}` not found."))?;
+            guard.accounts.remove(idx);
+            let dir = guard.account_dir(account_id);
+            if was_active {
+                guard.active_account_id = guard.accounts.first().map(|a| a.id.clone());
+            }
+            guard.save()?;
+            (guard.active_account_id.clone(), dir)
+        };
+
+        {
+            self.usage_by_account.write().await.remove(account_id);
+            self.last_known_balance_by_account
+                .lock()
+                .await
+                .remove(account_id);
+            self.account_token_cache.lock().await.remove(account_id);
+        }
+
+        if was_active {
+            self.reconcile_state_on_account_switch(new_active.clone())
+                .await;
+        } else {
+            self.emit_accounts_snapshot().await;
+        }
+
+        Ok((new_active, dir_to_remove))
+    }
+
+    pub async fn switch_active_account_state(
+        &self,
+        account_id: &str,
+    ) -> Result<ColabAccountSummary, String> {
+        let already_active = {
+            let guard = self.accounts.read().await;
+            if !guard.accounts.iter().any(|a| a.id == account_id) {
+                return Err(format!("Account `{account_id}` not found."));
+            }
+            guard.active_account_id.as_deref() == Some(account_id)
+        };
+
+        if already_active {
+            return self
+                .list_account_summaries()
+                .await
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .ok_or_else(|| format!("Account `{account_id}` not found."));
+        }
+
+        let active_running = self.active_service_names().await;
+        if !active_running.is_empty() {
+            let names: Vec<&str> = active_running.iter().map(|s| s.as_str()).collect();
+            return Err(format!(
+                "Cannot switch accounts while services are active ({}). Stop active services first.",
+                names.join(", ")
+            ));
+        }
+
+        {
+            let mut guard = self.accounts.write().await;
+            if !guard.accounts.iter().any(|a| a.id == account_id) {
+                return Err(format!("Account `{account_id}` not found."));
+            }
+            guard.active_account_id = Some(account_id.to_string());
+            guard.save()?;
+        }
+
+        self.reconcile_state_on_account_switch(Some(account_id.to_string()))
+            .await;
+
+        self.list_account_summaries()
+            .await
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| format!("Account `{account_id}` not found."))
+    }
+
+    pub async fn get_catalog(&self) -> Vec<ModelEntry> {
+        let cfg = self.config.read().await;
+        load_merged_catalog(&cfg.custom_models)
+    }
+
+    pub async fn dashboard_snapshot(&self) -> DashboardState {
+        let config = self.config.read().await.clone();
+        let services = self.services.read().await.clone();
+        let usage = self.usage.read().await.clone();
+        let drive = self.drive.read().await.clone();
+        let catalog = load_merged_catalog(&config.custom_models);
+        let api_base_url = format!("http://127.0.0.1:{}/v1", config.api_port);
+        let openai_base_url = format!("http://127.0.0.1:{}/openai/v1", config.api_port);
+        let anthropic_base_url = format!("http://127.0.0.1:{}/anthropic", config.api_port);
+        let accounts = self.list_account_summaries().await;
+        let active_account_id = self.active_account_id().await;
+        DashboardState {
+            config,
+            services,
+            usage,
+            catalog,
+            api_base_url,
+            openai_base_url,
+            anthropic_base_url,
+            drive_status: drive.drive_status,
+            drive_auth_url: drive.drive_auth_url,
+            drive_error: drive.drive_error,
+            drive_cache_path: drive.drive_cache_path,
+            accounts,
+            active_account_id,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static UPSTREAM_TIMEOUT_ENV_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn log_ring_buffer_evicts_oldest() {
+        let state = AppState::new(AppConfig::default());
+        for i in 0..(MAX_LOG_ENTRIES + 25) {
+            state
+                .push_log(Some(ServiceId::Flux), LogLevel::Info, format!("msg {i}"))
+                .await;
+        }
+        let logs = state.get_logs(None, None).await;
+        assert_eq!(logs.len(), MAX_LOG_ENTRIES);
+        assert_eq!(logs.first().unwrap().message, "msg 25");
+    }
+
+    #[tokio::test]
+    async fn usage_tracks_cu_delta_on_balance_drop() {
+        let state = AppState::new(AppConfig::default());
+        state
+            .record_usage_sample(Some(100.0), Some(1.5), 1, "raw1".to_string())
+            .await;
+        let snap = state
+            .record_usage_sample(Some(97.25), Some(1.5), 1, "raw2".to_string())
+            .await;
+        assert!((snap.session_cu_spent - 2.75).abs() < 1e-6);
+        assert!((snap.daily_cu_spent - 2.75).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn http_client_enforces_read_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .read_timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let res = client.get(format!("http://{addr}/health")).send().await;
+        assert!(res.is_err(), "hung socket should time out");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_child_drop_kills_process_group() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        configure_process_group(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().expect("child should have pid");
+        let managed = ManagedChild::new(child);
+        drop(managed);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "dropped ManagedChild process group should not remain alive");
+    }
+
+    #[tokio::test]
+    async fn usage_snapshot_includes_last_refreshed_at_and_account_id_backcompat() {
+        let state = AppState::new(AppConfig::default());
+        let snap = state
+            .record_usage_sample(Some(42.0), Some(1.5), 1, "raw".to_string())
+            .await;
+        assert!(snap.last_updated_at.is_some());
+        let refreshed = snap
+            .last_refreshed_at
+            .as_deref()
+            .expect("last_refreshed_at should be populated");
+        assert!(DateTime::parse_from_rfc3339(refreshed).is_ok());
+        assert_eq!(snap.account_id, None);
+
+        let legacy_json = r#"{
+            "balance_cu": 12.5,
+            "usage_rate_per_hour": 1.2,
+            "active_assignments": 1,
+            "session_cu_spent": 0.5,
+            "daily_cu_spent": 1.5,
+            "daily_date": "2026-11-28",
+            "last_updated_at": null,
+            "guardrail_triggered": false,
+            "guardrail_reason": null,
+            "raw_output": null
+        }"#;
+        let parsed: UsageSnapshot =
+            serde_json::from_str(legacy_json).expect("legacy UsageSnapshot should deserialize");
+        assert_eq!(parsed.last_refreshed_at, None);
+        assert_eq!(parsed.account_id, None);
+        assert_eq!(parsed.balance_cu, Some(12.5));
+    }
+
+    #[tokio::test]
+    async fn drive_status_serializes_snake_case_and_snapshot_includes_drive_fields() {
+        assert_eq!(
+            serde_json::to_string(&DriveStatus::Disabled).unwrap(),
+            r#""disabled""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DriveStatus::Configured).unwrap(),
+            r#""configured""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DriveStatus::Mounting).unwrap(),
+            r#""mounting""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DriveStatus::AuthRequired).unwrap(),
+            r#""auth_required""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DriveStatus::Mounted).unwrap(),
+            r#""mounted""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DriveStatus::Error).unwrap(),
+            r#""error""#
+        );
+
+        let cfg = AppConfig {
+            drive_cache_path: "/content/drive/MyDrive/custom-cache".to_string(),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg);
+        state
+            .set_drive_state(
+                DriveStatus::AuthRequired,
+                Some("https://accounts.google.com/o/oauth2/auth?x=1".to_string()),
+                None,
+                None,
+            )
+            .await;
+
+        let dash = state.dashboard_snapshot().await;
+        assert_eq!(dash.drive_status, DriveStatus::AuthRequired);
+        assert_eq!(
+            dash.drive_auth_url.as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?x=1")
+        );
+        assert_eq!(dash.drive_error, None);
+        assert_eq!(
+            dash.drive_cache_path,
+            "/content/drive/MyDrive/custom-cache"
+        );
+    }
+
+    #[test]
+    fn upstream_timeout_env_override_parses_positive_integers_and_falls_back() {
+        assert_eq!(parse_positive_u64_env(None, 300), 300);
+        assert_eq!(parse_positive_u64_env(Some(""), 300), 300);
+        assert_eq!(parse_positive_u64_env(Some("0"), 300), 300);
+        assert_eq!(parse_positive_u64_env(Some("-5"), 300), 300);
+        assert_eq!(parse_positive_u64_env(Some("abc"), 300), 300);
+        assert_eq!(parse_positive_u64_env(Some(" 45 "), 300), 45);
+
+        let _guard = UPSTREAM_TIMEOUT_ENV_LOCK.blocking_lock();
+        let prev = std::env::var_os("COLAB_UPSTREAM_TIMEOUT_SECS");
+        std::env::set_var("COLAB_UPSTREAM_TIMEOUT_SECS", "42");
+        let overridden = upstream_timeout_secs();
+        std::env::set_var("COLAB_UPSTREAM_TIMEOUT_SECS", "0");
+        let zero_fallback = upstream_timeout_secs();
+        match prev {
+            Some(v) => std::env::set_var("COLAB_UPSTREAM_TIMEOUT_SECS", v),
+            None => std::env::remove_var("COLAB_UPSTREAM_TIMEOUT_SECS"),
+        }
+        assert_eq!(overridden, 42);
+        assert_eq!(zero_fallback, DEFAULT_UPSTREAM_TIMEOUT_SECS);
+    }
+
+    #[tokio::test]
+    async fn per_account_cu_delta_topup_and_guardrail_isolation() {
+        let state = AppState::new(AppConfig::default());
+        state
+            .upsert_account_record(
+                AccountRecord {
+                    id: "acc_a".to_string(),
+                    email: "a@example.com".to_string(),
+                    label: "A".to_string(),
+                    added_at: "2026-11-28T00:00:00Z".to_string(),
+                    last_usage: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        state
+            .upsert_account_record(
+                AccountRecord {
+                    id: "acc_b".to_string(),
+                    email: "b@example.com".to_string(),
+                    label: "B".to_string(),
+                    added_at: "2026-11-28T00:00:00Z".to_string(),
+                    last_usage: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        state
+            .record_usage_sample_for_account(Some("acc_a"), Some(2500.0), Some(1.5), 1, "a1".into())
+            .await;
+        state
+            .record_usage_sample_for_account(Some("acc_b"), Some(100.0), Some(0.0), 0, "b1".into())
+            .await;
+
+        // Poll B dropping 100.0 -> 98.5: delta must be 1.5, never 2401.5; active state.usage stays acc_a
+        let b2 = state
+            .record_usage_sample_for_account(Some("acc_b"), Some(98.5), Some(1.0), 1, "b2".into())
+            .await;
+        assert!((b2.session_cu_spent - 1.5).abs() < 1e-6);
+        assert!((b2.daily_cu_spent - 1.5).abs() < 1e-6);
+        assert_eq!(state.usage.read().await.balance_cu, Some(2500.0));
+
+        // Top-up on B (98.5 -> 200.0) must not decrement spent
+        let b3 = state
+            .record_usage_sample_for_account(Some("acc_b"), Some(200.0), Some(0.0), 0, "b3".into())
+            .await;
+        assert!((b3.session_cu_spent - 1.5).abs() < 1e-6);
+
+        // Guardrail on A must not affect B
+        state
+            .update_account_guardrail(Some("acc_a"), true, Some("Daily limit".into()))
+            .await;
+        assert!(state.usage.read().await.guardrail_triggered);
+        assert!(
+            !state
+                .usage_by_account
+                .read()
+                .await
+                .get("acc_b")
+                .unwrap()
+                .guardrail_triggered
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_snapshot_serializes_accounts_and_active_account_id() {
+        let state = AppState::new(AppConfig::default());
+        let empty = state.dashboard_snapshot().await;
+        assert!(empty.accounts.is_empty());
+        assert_eq!(empty.active_account_id, None);
+
+        state
+            .upsert_account_record(
+                AccountRecord {
+                    id: "acc_1".to_string(),
+                    email: "user@example.com".to_string(),
+                    label: "Primary".to_string(),
+                    added_at: "2026-11-28T00:00:00Z".to_string(),
+                    last_usage: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let snap = state.dashboard_snapshot().await;
+        assert_eq!(snap.active_account_id.as_deref(), Some("acc_1"));
+        assert_eq!(snap.accounts.len(), 1);
+        assert!(snap.accounts[0].is_active);
+        let json_val = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json_val["active_account_id"], "acc_1");
+        assert_eq!(json_val["accounts"][0]["email"], "user@example.com");
+    }
+
+    #[tokio::test]
+    async fn last_account_removal_resets_legacy_last_known_balance() {
+        let state = AppState::new(AppConfig::default());
+
+        // Legacy mode records balance 100.0
+        let leg1 = state
+            .record_usage_sample(Some(100.0), Some(1.0), 1, "leg1".into())
+            .await;
+        assert!((leg1.session_cu_spent - 0.0).abs() < 1e-6);
+
+        // Add an account (becomes active), then remove it (returns to legacy None mode)
+        state
+            .upsert_account_record(
+                AccountRecord {
+                    id: "acc_only".to_string(),
+                    email: "only@example.com".to_string(),
+                    label: "Only".to_string(),
+                    added_at: "2026-11-28T00:00:00Z".to_string(),
+                    last_usage: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let (new_active, _) = state.remove_account_state("acc_only").await.unwrap();
+        assert_eq!(new_active, None);
+        assert_eq!(state.active_account_id().await, None);
+
+        // Next legacy poll at 80.0 must NOT compute a false 20.0 delta against pre-account 100.0
+        let leg2 = state
+            .record_usage_sample(Some(80.0), Some(0.0), 0, "leg2".into())
+            .await;
+        assert!(
+            (leg2.session_cu_spent - 0.0).abs() < 1e-6,
+            "expected 0.0 session_cu_spent after returning to legacy mode, got {}",
+            leg2.session_cu_spent
+        );
+        assert!(
+            (leg2.daily_cu_spent - 0.0).abs() < 1e-6,
+            "expected 0.0 daily_cu_spent after returning to legacy mode, got {}",
+            leg2.daily_cu_spent
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_all_child_groups_sync_terminates_tracked_process_groups() {
+        let state = AppState::new(AppConfig::default());
+
+        let mut tunnel_cmd = Command::new("sh");
+        tunnel_cmd.args(["-c", "sleep 30 & wait"]);
+        configure_process_group(&mut tunnel_cmd);
+        let tunnel_child = tunnel_cmd.spawn().unwrap();
+        let tunnel_pid = tunnel_child.id().expect("tunnel child should have pid");
+        {
+            let mut tunnels = state.tunnels.lock().await;
+            tunnels.insert(
+                ServiceId::QwenVl,
+                ManagedChild::new_tracked(tunnel_child, Arc::clone(&state.child_pgids)),
+            );
+        }
+
+        let mut detached_cmd = std::process::Command::new("sh");
+        detached_cmd.args(["-c", "sleep 30 & wait"]);
+        {
+            use std::os::unix::process::CommandExt;
+            detached_cmd.process_group(0);
+        }
+        let mut detached_child = detached_cmd.spawn().unwrap();
+        let detached_pid = detached_child.id();
+        state.register_child_pgid(Some(detached_pid));
+
+        assert!(is_process_group_alive_unix(tunnel_pid));
+        assert!(is_process_group_alive_unix(detached_pid));
+
+        state.kill_all_child_groups_sync();
+        let _ = detached_child.wait();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(
+            !is_process_group_alive_unix(tunnel_pid),
+            "tunnel process group should be terminated by kill_all_child_groups_sync"
+        );
+        assert!(
+            !is_process_group_alive_unix(detached_pid),
+            "detached process group should be terminated by kill_all_child_groups_sync"
+        );
+        assert!(state.child_pgids.lock().unwrap().is_empty());
+        assert!(state.tunnels.lock().await.is_empty());
+    }
+
+    #[test]
+    fn register_signal_pgid_ignores_zero_and_one() {
+        register_signal_pgid(0);
+        register_signal_pgid(1);
+        for slot in &SIGNAL_SAFE_PGIDS {
+            let v = slot.load(Ordering::Acquire);
+            assert_ne!(v, 1, "pgid 1 must never be registered in SIGNAL_SAFE_PGIDS");
+        }
+        unregister_signal_pgid(0);
+        unregister_signal_pgid(1);
+        #[cfg(unix)]
+        {
+            assert!(!is_process_group_alive_unix(0));
+            assert!(!is_process_group_alive_unix(1));
+        }
+    }
+}

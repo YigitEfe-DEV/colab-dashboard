@@ -1,0 +1,35 @@
+[package]
+name = "colab-dashboard"
+version = "0.1.0"
+description = "Open-source desktop orchestrator for GPU AI services on Google Colab with an embedded OpenAI-compatible API server"
+authors = ["Colab Dashboard Contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "colab_dashboard_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["macros"] }
+tower-http = { version = "0.5", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+futures-util = "0.3"
+bytes = "1"
+base64 = "0.22"
+sha2 = "0.11"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

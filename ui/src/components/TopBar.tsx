@@ -1,0 +1,759 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  Code2,
+  Copy,
+  Cpu,
+  Flame,
+  HelpCircle,
+  PowerOff,
+  RefreshCw,
+  RotateCcw,
+  User,
+} from 'lucide-react';
+import type {
+  ColabAccountSummary,
+  ServiceId,
+  ServiceRuntimeState,
+  TourSectionId,
+  UsageSnapshot,
+} from '../types/api';
+import type { Translations } from '../i18n/translations';
+import { TOUR_SECTION_ORDER } from '../tour/tourSteps';
+
+const SERVICE_ORDER: ServiceId[] = ['qwen_vl', 'flux', 'tts_tr'];
+
+interface TopBarProps {
+  usage: UsageSnapshot;
+  usageLoading: boolean;
+  activeVms: number;
+  services: Record<ServiceId, ServiceRuntimeState>;
+  apiBaseUrl: string;
+  openaiBaseUrl?: string;
+  anthropicBaseUrl?: string;
+  completedTourSections: string[];
+  accounts?: ColabAccountSummary[];
+  activeAccountId?: string | null;
+  t: Translations;
+  onStopServices: (services: ServiceId[], stopAll: boolean) => Promise<void>;
+  onRefreshUsage: () => Promise<void>;
+  onSwitchAccount?: (accountId: string) => Promise<void>;
+  onOpenAccountSettings?: () => void;
+  onOpenSnippets?: () => void;
+  onStartTourSection: (section: TourSectionId) => void;
+  onResetAllTours: () => Promise<void>;
+}
+
+function formatRefreshedTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+export const TopBar: React.FC<TopBarProps> = ({
+  usage,
+  usageLoading,
+  activeVms,
+  services,
+  apiBaseUrl,
+  openaiBaseUrl,
+  anthropicBaseUrl,
+  completedTourSections,
+  accounts = [],
+  activeAccountId = null,
+  t,
+  onStopServices,
+  onRefreshUsage,
+  onSwitchAccount,
+  onOpenAccountSettings,
+  onOpenSnippets,
+  onStartTourSection,
+  onResetAllTours,
+}) => {
+  const [copiedId, setCopiedId] = useState<'openai' | 'anthropic' | 'v1' | null>(null);
+  const [apiMenuOpen, setApiMenuOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [shutdownMenuOpen, setShutdownMenuOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ServiceId[]>([]);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    mode: 'selected' | 'all';
+    ids: ServiceId[];
+  } | null>(null);
+  const [killing, setKilling] = useState(false);
+  const [tourMenuOpen, setTourMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+
+  const apiMenuRef = useRef<HTMLDivElement | null>(null);
+  const tourMenuRef = useRef<HTMLDivElement | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const shutdownMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const activeServiceEntries = SERVICE_ORDER.map((id) => services[id]).filter(
+    (s): s is ServiceRuntimeState =>
+      Boolean(s) && (s.status === 'running' || s.status === 'starting')
+  );
+  const activeIds = activeServiceEntries.map((s) => s.service);
+  const activeIdsKey = activeIds.join(',');
+
+  useEffect(() => {
+    const nextActiveIds = activeIdsKey ? (activeIdsKey.split(',') as ServiceId[]) : [];
+    const activeSet = new Set(nextActiveIds);
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => activeSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+    setPendingConfirm((prev) => {
+      if (!prev) return null;
+      if (prev.mode === 'all') {
+        if (nextActiveIds.length === 0) return null;
+        const same =
+          prev.ids.length === nextActiveIds.length &&
+          prev.ids.every((id, idx) => id === nextActiveIds[idx]);
+        return same ? prev : { ...prev, ids: nextActiveIds };
+      }
+      const nextIds = prev.ids.filter((id) => activeSet.has(id));
+      if (nextIds.length === 0) return null;
+      return nextIds.length === prev.ids.length ? prev : { ...prev, ids: nextIds };
+    });
+    if (activeSet.size === 0) {
+      setShutdownMenuOpen(false);
+    }
+  }, [activeIdsKey]);
+
+  useEffect(() => {
+    if (!apiMenuOpen && !tourMenuOpen && !accountMenuOpen && !shutdownMenuOpen && !pendingConfirm) {
+      return;
+    }
+    const onOutside = (e: MouseEvent) => {
+      if (apiMenuOpen && apiMenuRef.current && !apiMenuRef.current.contains(e.target as Node)) {
+        setApiMenuOpen(false);
+      }
+      if (tourMenuOpen && tourMenuRef.current && !tourMenuRef.current.contains(e.target as Node)) {
+        setTourMenuOpen(false);
+      }
+      if (
+        accountMenuOpen &&
+        accountMenuRef.current &&
+        !accountMenuRef.current.contains(e.target as Node)
+      ) {
+        setAccountMenuOpen(false);
+      }
+      if (
+        shutdownMenuOpen &&
+        shutdownMenuRef.current &&
+        !shutdownMenuRef.current.contains(e.target as Node)
+      ) {
+        setShutdownMenuOpen(false);
+        setSelectedIds([]);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setApiMenuOpen(false);
+        setTourMenuOpen(false);
+        setAccountMenuOpen(false);
+        if (shutdownMenuOpen) {
+          setShutdownMenuOpen(false);
+          setSelectedIds([]);
+        }
+        if (pendingConfirm && !killing) {
+          setPendingConfirm(null);
+          setSelectedIds([]);
+        }
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [apiMenuOpen, tourMenuOpen, accountMenuOpen, shutdownMenuOpen, pendingConfirm, killing]);
+
+  const origin = apiBaseUrl.replace(/\/(openai\/v1|v1|anthropic)\/?$/, '');
+  const resolvedOpenaiUrl = openaiBaseUrl || `${origin}/openai/v1`;
+  const resolvedAnthropicUrl = anthropicBaseUrl || `${origin}/anthropic`;
+  const resolvedCompatUrl = `${origin}/v1`;
+  const hostPort = origin.replace(/^https?:\/\//, '');
+
+  const handleCopyUrl = async (id: 'openai' | 'anthropic' | 'v1', url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefreshUsage();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const toggleShutdownSelection = (sid: ServiceId) => {
+    setSelectedIds((prev) =>
+      prev.includes(sid) ? prev.filter((id) => id !== sid) : [...prev, sid]
+    );
+  };
+
+  const handleConfirmShutdown = async () => {
+    if (!pendingConfirm || pendingConfirm.ids.length === 0) return;
+    setKilling(true);
+    try {
+      await onStopServices(pendingConfirm.ids, pendingConfirm.mode === 'all');
+      setPendingConfirm(null);
+      setSelectedIds([]);
+    } finally {
+      setKilling(false);
+    }
+  };
+
+  const isCuLoading = usageLoading && usage.balance_cu == null;
+  const refreshedIso = usage.last_refreshed_at ?? usage.last_updated_at;
+  const refreshedTime = formatRefreshedTime(refreshedIso);
+  const activeAccount =
+    accounts.find((a) => a.id === activeAccountId) ??
+    accounts.find((a) => a.is_active) ??
+    null;
+
+  const handleSelectAccount = async (accountId: string) => {
+    if (accountId === activeAccount?.id) {
+      setAccountMenuOpen(false);
+      return;
+    }
+    if (!onSwitchAccount) return;
+    setSwitchingId(accountId);
+    setSwitchError(null);
+    try {
+      await onSwitchAccount(accountId);
+      setAccountMenuOpen(false);
+    } catch (err) {
+      setSwitchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingId(null);
+    }
+  };
+
+  const activeVmResourceSummary = activeServiceEntries
+    .map((s) => {
+      const r = s.resources ?? s.system_resources ?? s.vm_resources ?? null;
+      if (!r) {
+        return {
+          service: s.service,
+          label: t.services[s.service].title,
+          gpu: s.status === 'starting' ? t.status.starting : '—',
+          vram: null as string | null,
+          ram: null as string | null,
+          disk: null as string | null,
+          cpu: null as string | null,
+        };
+      }
+      const gpu = (r.gpu_model || r.gpu_name || '').trim() || 'GPU';
+      const vUsed = r.vram_used_gb ?? (r.vram_used_mb != null ? r.vram_used_mb / 1024 : null);
+      const vTot = r.vram_total_gb ?? (r.vram_total_mb != null ? r.vram_total_mb / 1024 : null);
+      const rUsed = r.ram_used_gb ?? (r.ram_used_mb != null ? r.ram_used_mb / 1024 : null);
+      const rTot = r.ram_total_gb ?? (r.ram_total_mb != null ? r.ram_total_mb / 1024 : null);
+      return {
+        service: s.service,
+        label: t.services[s.service].title,
+        gpu: gpu.replace(/^NVIDIA\s+/i, ''),
+        vram: vUsed != null && vTot != null ? `${vUsed.toFixed(1)}/${vTot.toFixed(0)}G` : null,
+        ram: rUsed != null && rTot != null ? `${rUsed.toFixed(1)}/${rTot.toFixed(0)}G` : null,
+        disk:
+          r.disk_used_gb != null && r.disk_total_gb != null
+            ? `${r.disk_used_gb.toFixed(0)}/${r.disk_total_gb.toFixed(0)}G`
+            : null,
+        cpu: r.cpu_cores != null ? `${Math.round(r.cpu_cores)}c` : null,
+      };
+    });
+
+  return (
+    <>
+      <header className="topbar">
+        <div className="topbar-metrics">
+          <div
+            className={`topbar-stat ${isCuLoading ? 'pulse-subtle' : ''}`}
+            data-tour="topbar-cu"
+            title={
+              `${t.topbar.cuBalance} · ${t.topbar.dailyShort}: ${usage.daily_cu_spent.toFixed(1)} · ${t.topbar.sessionShort}: ${usage.session_cu_spent.toFixed(1)}` +
+              (refreshedIso ? ` · ${t.topbar.lastRefreshed}: ${refreshedIso}` : '')
+            }
+          >
+            <Cpu size={13} color="#818cf8" />
+            <strong>
+              {usage.balance_cu != null ? usage.balance_cu.toFixed(1) : '—'}
+            </strong>
+            <span className="topbar-unit">CU</span>
+            <span className="topbar-sep">·</span>
+            <Flame size={12} color="#f59e0b" />
+            <span className="topbar-rate">
+              {usage.usage_rate_per_hour != null
+                ? `${usage.usage_rate_per_hour.toFixed(2)} CU/hr`
+                : '0.00 CU/hr'}
+            </span>
+            <span className="sr-only" data-testid="topbar-cu-meta">
+              {t.topbar.dailyShort}: {usage.daily_cu_spent.toFixed(1)} · {t.topbar.sessionShort}:{' '}
+              {usage.session_cu_spent.toFixed(1)}
+              {refreshedTime ? ` · ${refreshedTime}` : ''}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              style={{ width: 20, height: 20 }}
+              onClick={handleRefresh}
+              title={t.topbar.refreshUsage}
+              aria-label={t.topbar.refreshUsage}
+            >
+              <RefreshCw size={11} className={refreshing || isCuLoading ? 'spin' : ''} />
+            </button>
+          </div>
+
+          {usage.guardrail_triggered && (
+            <div
+              className="topbar-stat guardrail-warn"
+              role="alert"
+              data-testid="topbar-guardrail-warn"
+              title={usage.guardrail_reason ?? t.topbar.guardrailTriggered}
+            >
+              <AlertTriangle size={13} color="#f87171" />
+              <span>{usage.guardrail_reason || t.topbar.guardrailTriggered}</span>
+            </div>
+          )}
+
+          <div className="topbar-vm-bar" data-testid="topbar-vm-resources" title={t.topbar.activeVms}>
+            <Activity size={13} color={activeVms > 0 ? '#10b981' : '#64748b'} />
+            <strong className="topbar-vm-count">{activeVms}</strong>
+            {activeVmResourceSummary.length === 0 ? (
+              <span className="topbar-vm-empty">{t.topbar.activeVms}</span>
+            ) : (
+              activeVmResourceSummary.map((vm) => (
+                <span key={vm.service} className="topbar-vm-chip">
+                  <strong>{vm.gpu}</strong>
+                  {vm.vram && <span>VRAM {vm.vram}</span>}
+                  {vm.ram && <span>RAM {vm.ram}</span>}
+                  {vm.disk && <span>Disk {vm.disk}</span>}
+                  {vm.cpu && <span>{vm.cpu}</span>}
+                </span>
+              ))
+            )}
+          </div>
+
+          <div className="api-menu-wrap" ref={apiMenuRef} style={{ display: 'none' }}>
+            <button
+              type="button"
+              className="metric-pill clickable api-pill"
+              data-testid="topbar-api-pill"
+              onClick={() => setApiMenuOpen((v) => !v)}
+              title={`${resolvedOpenaiUrl} · ${resolvedAnthropicUrl}`}
+              aria-expanded={apiMenuOpen}
+            >
+              <strong className="api-pill-url">{hostPort}</strong>
+              <span className="api-pill-prefixes">/openai/v1 · /anthropic</span>
+              <ChevronDown size={12} color="#94a3b8" />
+            </button>
+
+            {apiMenuOpen && (
+              <div className="api-dropdown" role="menu" data-testid="topbar-api-dropdown">
+                <div className="tour-dropdown-header">{t.topbar.routerEndpoints}</div>
+                <button
+                  type="button"
+                  className="api-dropdown-item"
+                  onClick={() => void handleCopyUrl('openai', resolvedOpenaiUrl)}
+                >
+                  <div className="api-dropdown-meta">
+                    <span className="api-dropdown-label">{t.topbar.openaiRouter}</span>
+                    <span className="api-dropdown-url">{resolvedOpenaiUrl}</span>
+                  </div>
+                  {copiedId === 'openai' ? (
+                    <Check size={13} color="#10b981" />
+                  ) : (
+                    <Copy size={13} color="#94a3b8" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="api-dropdown-item"
+                  onClick={() => void handleCopyUrl('anthropic', resolvedAnthropicUrl)}
+                >
+                  <div className="api-dropdown-meta">
+                    <span className="api-dropdown-label">{t.topbar.anthropicRouter}</span>
+                    <span className="api-dropdown-url">{resolvedAnthropicUrl}</span>
+                  </div>
+                  {copiedId === 'anthropic' ? (
+                    <Check size={13} color="#10b981" />
+                  ) : (
+                    <Copy size={13} color="#94a3b8" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="api-dropdown-item"
+                  onClick={() => void handleCopyUrl('v1', resolvedCompatUrl)}
+                >
+                  <div className="api-dropdown-meta">
+                    <span className="api-dropdown-label">{t.topbar.compatRouter}</span>
+                    <span className="api-dropdown-url">{resolvedCompatUrl}</span>
+                  </div>
+                  {copiedId === 'v1' ? (
+                    <Check size={13} color="#10b981" />
+                  ) : (
+                    <Copy size={13} color="#94a3b8" />
+                  )}
+                </button>
+                {onOpenSnippets && (
+                  <>
+                    <div className="tour-dropdown-sep" />
+                    <button
+                      type="button"
+                      className="tour-dropdown-item reset"
+                      onClick={() => {
+                        setApiMenuOpen(false);
+                        onOpenSnippets();
+                      }}
+                    >
+                      <Code2 size={13} />
+                      <span>{t.dashboard.apiSnippets}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="topbar-actions">
+          {onOpenSnippets && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="topbar-snippets-btn"
+              onClick={onOpenSnippets}
+              title={t.dashboard.apiSnippets}
+            >
+              <Code2 size={13} />
+              <span>{t.topbar.snippetsBtn}</span>
+            </button>
+          )}
+          <div className="account-menu-wrap" ref={accountMenuRef}>
+            <button
+              type="button"
+              className="account-pill-btn"
+              data-testid="topbar-account-switcher"
+              onClick={() => {
+                setAccountMenuOpen((v) => !v);
+                setSwitchError(null);
+              }}
+              title={activeAccount ? activeAccount.email : t.topbar.noAccount}
+              aria-expanded={accountMenuOpen}
+            >
+              <User size={13} color="#a5b4fc" />
+              <span className="account-pill-email">
+                {activeAccount ? activeAccount.email : t.topbar.noAccount}
+              </span>
+              {activeAccount?.usage?.balance_cu != null && (
+                <span className="account-pill-cu">
+                  {activeAccount.usage.balance_cu.toFixed(1)} CU
+                </span>
+              )}
+              <ChevronDown size={12} color="#94a3b8" />
+            </button>
+
+            {accountMenuOpen && (
+              <div className="account-dropdown" role="menu">
+                <div className="tour-dropdown-header">{t.topbar.switchAccount}</div>
+
+                {activeVms > 0 && (
+                  <div className="account-dropdown-warn" role="status">
+                    <AlertTriangle size={12} />
+                    <span>{t.topbar.switchVmWarning}</span>
+                  </div>
+                )}
+
+                {switchError && (
+                  <div className="account-dropdown-error" role="alert">
+                    {switchError}
+                  </div>
+                )}
+
+                {accounts.length === 0 ? (
+                  <div className="account-dropdown-empty">{t.topbar.noAccount}</div>
+                ) : (
+                  accounts.map((acc) => {
+                    const isAct = acc.id === activeAccount?.id;
+                    return (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        className={`account-dropdown-item ${isAct ? 'active' : ''}`}
+                        disabled={switchingId === acc.id}
+                        onClick={() => void handleSelectAccount(acc.id)}
+                      >
+                        <div className="account-dropdown-info">
+                          <span className="account-dropdown-email">{acc.email}</span>
+                          {acc.label && acc.label !== acc.email && (
+                            <span className="account-dropdown-label">{acc.label}</span>
+                          )}
+                        </div>
+                        <div className="account-dropdown-right">
+                          <span className="account-dropdown-cu">
+                            {acc.usage?.balance_cu != null
+                              ? `${acc.usage.balance_cu.toFixed(1)} CU`
+                              : '—'}
+                          </span>
+                          {isAct && (
+                            <span className="account-active-badge">{t.accounts.activeBadge}</span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+
+                {onOpenAccountSettings && (
+                  <>
+                    <div className="tour-dropdown-sep" />
+                    <button
+                      type="button"
+                      className="tour-dropdown-item reset"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onOpenAccountSettings();
+                      }}
+                    >
+                      <span>{t.topbar.manageAccounts}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="tour-menu-wrap" ref={tourMenuRef}>
+            <button
+              type="button"
+              className="btn btn-icon"
+              onClick={() => setTourMenuOpen((v) => !v)}
+              title={t.topbar.tutorialTooltip}
+              aria-expanded={tourMenuOpen}
+            >
+              <HelpCircle size={15} />
+            </button>
+
+            {tourMenuOpen && (
+              <div className="tour-dropdown">
+                <div className="tour-dropdown-header">{t.topbar.tourMenuTitle}</div>
+                {TOUR_SECTION_ORDER.map((sec) => {
+                  const done = completedTourSections.includes(sec);
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      className="tour-dropdown-item"
+                      onClick={() => {
+                        setTourMenuOpen(false);
+                        onStartTourSection(sec);
+                      }}
+                    >
+                      <span>{t.tour.sections[sec]}</span>
+                      {done && <Check size={13} color="#10b981" />}
+                    </button>
+                  );
+                })}
+                <div className="tour-dropdown-sep" />
+                <button
+                  type="button"
+                  className="tour-dropdown-item reset"
+                  onClick={async () => {
+                    setTourMenuOpen(false);
+                    await onResetAllTours();
+                  }}
+                >
+                  <RotateCcw size={13} />
+                  <span>{t.topbar.tourResetAll}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="shutdown-menu-wrap" ref={shutdownMenuRef}>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              data-testid="topbar-vm-shutdown"
+              data-tour="topbar-vm-shutdown"
+              disabled={activeServiceEntries.length === 0}
+              aria-haspopup="menu"
+              aria-expanded={shutdownMenuOpen}
+              onClick={() => {
+                if (activeServiceEntries.length === 0) return;
+                if (shutdownMenuOpen) {
+                  setShutdownMenuOpen(false);
+                  setSelectedIds([]);
+                } else {
+                  setShutdownMenuOpen(true);
+                }
+              }}
+            >
+              <PowerOff size={13} />
+              <span>{t.topbar.shutdownTrigger}</span>
+            </button>
+
+            {shutdownMenuOpen && activeServiceEntries.length > 0 && (
+              <div className="shutdown-dropdown" role="menu" data-testid="topbar-shutdown-menu">
+                <div className="tour-dropdown-header">{t.topbar.shutdownMenuTitle}</div>
+                {activeServiceEntries.map((svc) => {
+                  const sid = svc.service;
+                  const checked = selectedIds.includes(sid);
+                  const res = svc.resources ?? svc.system_resources ?? svc.vm_resources ?? null;
+                  const gpuLabel = (res?.gpu_model || res?.gpu_name || '').trim();
+                  return (
+                    <button
+                      key={sid}
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={checked}
+                      className={`shutdown-option-row ${checked ? 'selected' : ''}`}
+                      data-testid={`shutdown-option-${sid}`}
+                      onClick={() => toggleShutdownSelection(sid)}
+                    >
+                      <span
+                        className={`shutdown-checkbox ${checked ? 'checked' : ''}`}
+                        aria-hidden="true"
+                      >
+                        {checked && <Check size={11} />}
+                      </span>
+                      <span className="shutdown-option-label">{t.services[sid].title}</span>
+                      {gpuLabel && <span className="shutdown-option-gpu">{gpuLabel}</span>}
+                    </button>
+                  );
+                })}
+                <div className="tour-dropdown-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="shutdown-option-row shutdown-all-row"
+                  data-testid="topbar-shutdown-all-option"
+                  onClick={() => {
+                    setSelectedIds([]);
+                    setShutdownMenuOpen(false);
+                    setPendingConfirm({ mode: 'all', ids: activeIds });
+                  }}
+                >
+                  <PowerOff size={13} />
+                  <span className="shutdown-option-label">{t.topbar.shutdownAllOption}</span>
+                  <span className="shutdown-option-count">{activeIds.length}</span>
+                </button>
+                <div className="shutdown-dropdown-footer">
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    style={{ width: '100%' }}
+                    data-testid="topbar-shutdown-selected-btn"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => {
+                      if (selectedIds.length === 0) return;
+                      setShutdownMenuOpen(false);
+                      setPendingConfirm({ mode: 'selected', ids: selectedIds });
+                    }}
+                  >
+                    <PowerOff size={13} />
+                    <span>
+                      {selectedIds.length > 0
+                        ? `${t.topbar.shutdownSelectedBtn} (${selectedIds.length})`
+                        : t.topbar.shutdownSelectedBtn}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {pendingConfirm && pendingConfirm.ids.length > 0 && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!killing) {
+              setPendingConfirm(null);
+              setSelectedIds([]);
+            }
+          }}
+        >
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            data-testid="shutdown-confirm-dialog"
+            style={{ maxWidth: 440 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#f87171' }}>
+                <PowerOff size={17} />
+                {t.topbar.shutdownConfirmTitle}
+              </h3>
+            </div>
+            <div className="modal-body">
+              <p style={{ color: 'var(--text-secondary)', fontSize: 13.5 }}>
+                {t.topbar.shutdownConfirmBody}
+              </p>
+              <ul className="shutdown-confirm-list" data-testid="shutdown-confirm-list">
+                {pendingConfirm.ids.map((sid) => {
+                  const svc = services[sid];
+                  const res = svc?.resources ?? svc?.system_resources ?? svc?.vm_resources ?? null;
+                  const gpuLabel = (res?.gpu_model || res?.gpu_name || '').trim();
+                  return (
+                    <li key={sid} className="shutdown-confirm-item">
+                      <span className="shutdown-confirm-title">{t.services[sid].title}</span>
+                      {(gpuLabel || svc?.session_name) && (
+                        <span className="shutdown-confirm-meta">
+                          {[gpuLabel, svc?.session_name].filter(Boolean).join(' · ')}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                data-testid="cancel-shutdown"
+                disabled={killing}
+                onClick={() => {
+                  setPendingConfirm(null);
+                  setSelectedIds([]);
+                }}
+              >
+                {t.topbar.cancel}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                data-testid="confirm-shutdown"
+                disabled={killing}
+                onClick={handleConfirmShutdown}
+              >
+                <PowerOff size={14} />
+                {t.topbar.shutdownConfirmBtn}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

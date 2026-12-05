@@ -1,0 +1,185 @@
+import React, { useEffect, useState } from 'react';
+import { Check, Copy, ExternalLink, Loader2, Play } from 'lucide-react';
+import type { BootStage, DriveConnectionState, ServiceRuntimeState } from '../types/api';
+import type { Translations } from '../i18n/translations';
+
+interface WakeStatusCardProps {
+  runtime: ServiceRuntimeState;
+  autoWake: boolean;
+  isWaiting: boolean;
+  t: Translations;
+  driveState?: DriveConnectionState;
+  onConfirmDriveAuth?: () => Promise<DriveConnectionState | void>;
+  onStartService?: () => void;
+}
+
+export function getBootStageLabel(stage: BootStage, t: Translations): string {
+  return t.bootStages[stage] ?? stage;
+}
+
+export function computeBootPercent(runtime: ServiceRuntimeState): number {
+  const p = runtime.progress;
+  if (!p) return runtime.status === 'running' ? 100 : 12;
+  if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
+    return Math.max(0, Math.min(100, Math.round(p.percent)));
+  }
+  if (p.stage === 'ready') return 100;
+  if (p.stage_total > 0) {
+    return Math.max(5, Math.min(98, Math.round((p.stage_index / p.stage_total) * 100)));
+  }
+  return 15;
+}
+
+export const WakeStatusCard: React.FC<WakeStatusCardProps> = ({
+  runtime,
+  autoWake,
+  isWaiting,
+  t,
+  driveState,
+  onConfirmDriveAuth,
+  onStartService,
+}) => {
+  const [elapsed, setElapsed] = useState(0);
+  const [confirming, setConfirming] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  const isBooting = runtime.status === 'starting' || (isWaiting && runtime.status !== 'running');
+
+  useEffect(() => {
+    if (!isBooting) {
+      setElapsed(0);
+      return;
+    }
+    const start = Date.now();
+    const id = setInterval(() => {
+      setElapsed(Math.floor((Date.now() - start) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isBooting]);
+
+  if (runtime.status === 'sleeping' && !isWaiting) {
+    return (
+      <div className="wake-card sleeping">
+        <div className="wake-card-row">
+          <span className="wake-card-title">
+            {autoWake ? t.wake.sleepingAuto : t.wake.sleepingManual}
+          </span>
+          {!autoWake && onStartService && (
+            <button className="btn btn-sm btn-success" onClick={onStartService}>
+              <Play size={12} />
+              {t.services.start}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!isBooting) return null;
+
+  const progress = runtime.progress;
+  const stage = progress?.stage ?? 'provisioning_vm';
+  const pct = computeBootPercent(runtime);
+  const stageLabel = getBootStageLabel(stage, t);
+  const stepText =
+    progress && progress.stage_total > 0
+      ? `${progress.stage_index}/${progress.stage_total}`
+      : '';
+
+  return (
+    <div className="wake-card booting">
+      <div className="wake-card-row">
+        <span className="wake-card-title">
+          <Loader2 size={14} className="spin" color="#fbbf24" />
+          <span>
+            {stageLabel}
+            {progress?.percent != null ? ` (${pct}%)` : ''}
+          </span>
+        </span>
+        <span className="wake-card-meta">
+          {stepText && <span>{stepText}</span>}
+          <span>{elapsed}s</span>
+        </span>
+      </div>
+
+      <div className="progress-track">
+        <div className="progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+
+      {(progress?.detail || progress?.last_log_line) && (
+        <div className="wake-card-log" title={progress.last_log_line ?? progress.detail ?? ''}>
+          {progress.detail ?? progress.last_log_line}
+        </div>
+      )}
+
+      {driveState?.drive_status === 'auth_required' && driveState.drive_auth_url && (
+        <div className="drive-auth-box" data-testid="wake-drive-auth-box">
+          <p className="drive-auth-prompt">{t.drive.authRequiredBody}</p>
+          <a
+            href={driveState.drive_auth_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="drive-auth-url"
+          >
+            {driveState.drive_auth_url}
+          </a>
+          <div className="drive-auth-actions">
+            <a
+              href={driveState.drive_auth_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-sm"
+            >
+              <ExternalLink size={13} />
+              {t.drive.openUrl}
+            </a>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={async () => {
+                if (!driveState.drive_auth_url) return;
+                try {
+                  await navigator.clipboard.writeText(driveState.drive_auth_url);
+                  setCopiedUrl(true);
+                  setTimeout(() => setCopiedUrl(false), 1600);
+                } catch {
+                  // ignore
+                }
+              }}
+            >
+              {copiedUrl ? <Check size={13} color="#10b981" /> : <Copy size={13} />}
+              {copiedUrl ? t.drive.copiedUrl : t.drive.copyUrl}
+            </button>
+            {onConfirmDriveAuth && (
+              <button
+                type="button"
+                className="btn btn-sm btn-success"
+                disabled={confirming}
+                onClick={async () => {
+                  setConfirming(true);
+                  setConfirmError(null);
+                  try {
+                    await onConfirmDriveAuth();
+                  } catch (err) {
+                    setConfirmError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setConfirming(false);
+                  }
+                }}
+              >
+                <Check size={13} />
+                {confirming ? t.drive.confirming : t.drive.confirmAuth}
+              </button>
+            )}
+          </div>
+          {confirmError && <div className="service-error-box">{confirmError}</div>}
+        </div>
+      )}
+
+      {driveState?.drive_status === 'error' && driveState.drive_error && (
+        <div className="service-error-box">{driveState.drive_error}</div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,1389 @@
+import type { BootStage, DriveStatus, TourSectionId } from '../types/api';
+
+export type Language = 'tr' | 'en';
+
+export interface Translations {
+  appName: string;
+  nav: {
+    dashboard: string;
+    chat: string;
+    flux: string;
+    tts: string;
+    router: string;
+    mcp: string;
+    logs: string;
+    settings: string;
+    machines: string;
+  };
+  machines: {
+    title: string;
+    subtitle: string;
+    refresh: string;
+    lastUpdated: string;
+    empty: string;
+    listError: string;
+    origin: { dashboard: string; cli: string; external: string };
+    originHint: { dashboard: string; cli: string; external: string };
+    unnamed: string;
+    uptime: string;
+    uptimeSeen: string;
+    stop: string;
+    stopping: string;
+    confirmTitle: string;
+    confirmBody: string;
+    confirmExternal: string;
+    confirmYes: string;
+    cancel: string;
+    liveLoad: string;
+    liveLoadHint: string;
+    loadPending: string;
+    loadError: string;
+    loadFirstHint: string;
+    loadUpdating: string;
+    loadOff: string;
+    loadStale: string;
+    retry: string;
+    updating: string;
+    secondsShort: string;
+    gpuUtil: string;
+    vram: string;
+    cpu: string;
+    ram: string;
+    disk: string;
+    temp: string;
+    power: string;
+    loadAvg: string;
+    sampled: string;
+    creditTitle: string;
+    balance: string;
+    rateNow: string;
+    spentInRange: string;
+    timeLeft: string;
+    peakRate: string;
+    avgRate: string;
+    topups: string;
+    range: { '24h': string; '7d': string; '30d': string };
+    balanceChart: string;
+    spendChart: string;
+    noHistory: string;
+    trackingSince: string;
+    showTable: string;
+    hideTable: string;
+    colTime: string;
+    colSpent: string;
+    colTopup: string;
+    colPeak: string;
+    colMachines: string;
+    perHour: string;
+  };
+  topbar: {
+    cuBalance: string;
+    burnRate: string;
+    activeVms: string;
+    apiUrl: string;
+    routerEndpoints: string;
+    openaiRouter: string;
+    anthropicRouter: string;
+    compatRouter: string;
+    snippetsBtn: string;
+    copied: string;
+    shutdownTrigger: string;
+    shutdownMenuTitle: string;
+    shutdownAllOption: string;
+    shutdownSelectedBtn: string;
+    shutdownConfirmTitle: string;
+    shutdownConfirmBody: string;
+    shutdownConfirmBtn: string;
+    cancel: string;
+    tutorialTooltip: string;
+    refreshUsage: string;
+    mockMode: string;
+    tourMenuTitle: string;
+    tourResetAll: string;
+    dailyShort: string;
+    sessionShort: string;
+    lastRefreshed: string;
+    guardrailTriggered: string;
+    noAccount: string;
+    switchAccount: string;
+    switchVmWarning: string;
+    manageAccounts: string;
+  };
+  status: {
+    sleeping: string;
+    starting: string;
+    running: string;
+    stopping: string;
+    error: string;
+  };
+  bootStages: Record<BootStage, string>;
+  wake: {
+    sleepingAuto: string;
+    sleepingManual: string;
+  };
+  services: {
+    qwen_vl: { title: string };
+    flux: { title: string };
+    tts_tr: { title: string };
+    model: string;
+    gpu: string;
+    highRam: string;
+    retryGpus: string;
+    retryAuto: string;
+    idleRemaining: string;
+    idleSleeping: string;
+    start: string;
+    stop: string;
+    starting: string;
+    stopping: string;
+    openPlayground: string;
+    hfTokenTag: string;
+    driveStatus: Record<DriveStatus | 'off', string>;
+    resources: {
+      panelTitle: string;
+      collecting: string;
+      gpu: string;
+      vram: string;
+      ram: string;
+      disk: string;
+      cpu: string;
+      coresUnit: string;
+    };
+  };
+  dashboard: {
+    title: string;
+    apiSnippets: string;
+    logsTitle: string;
+    logsAll: string;
+    logsClear: string;
+    logsEmpty: string;
+    logsAutoScroll: string;
+    logsExpand: string;
+    logsCollapse: string;
+  };
+  snippets: {
+    title: string;
+    copy: string;
+    copied: string;
+    chatTab: string;
+    fluxTab: string;
+    ttsTab: string;
+    codexTab: string;
+    claudeTab: string;
+    codexEnvLabel: string;
+    codexConfigLabel: string;
+    claudeCliLabel: string;
+    claudeSdkLabel: string;
+  };
+  logsPage: {
+    title: string;
+    serviceFilter: string;
+    levelFilter: string;
+    searchPlaceholder: string;
+    allServices: string;
+    allLevels: string;
+    systemService: string;
+    pauseScroll: string;
+    resumeScroll: string;
+    clear: string;
+    empty: string;
+    exportTitle: string;
+    formatLabel: string;
+    formatLog: string;
+    formatJson: string;
+    formatMarkdown: string;
+    saveFile: string;
+    copyClipboard: string;
+    savedTo: string;
+    copiedClipboard: string;
+    redactedCount: string;
+  };
+  tour: {
+    back: string;
+    next: string;
+    gotIt: string;
+    skip: string;
+    sections: Record<TourSectionId, string>;
+  };
+  chat: {
+    title: string;
+    newChat: string;
+    untitledChat: string;
+    threadsToggle: string;
+    rename: string;
+    deleteChat: string;
+    clear: string;
+    stopStream: string;
+    placeholder: string;
+    send: string;
+    attachImage: string;
+    dropHint: string;
+    emptyState: string;
+    streaming: string;
+    systemPrompt: string;
+    systemPromptToggle: string;
+    temperature: string;
+    maxTokens: string;
+    thinkingLabel: string;
+  };
+  router: {
+    title: string;
+    authSection: string;
+  };
+  mcp: {
+    title: string;
+    enabledLabel: string;
+    portLabel: string;
+    applyPort: string;
+    approvalModeLabel: string;
+    modeDirect: string;
+    modeApproval: string;
+    httpEndpoint: string;
+    stdioCommand: string;
+    copySnippet: string;
+    snippetCopied: string;
+    showSnippet: string;
+    hideSnippet: string;
+    pendingTitle: string;
+    approve: string;
+    reject: string;
+    auditTitle: string;
+    allTools: string;
+    allStatuses: string;
+    clearAudit: string;
+    emptyAudit: string;
+    argumentsLabel: string;
+    resultLabel: string;
+    replayLabel: string;
+    status: {
+      pending_approval: string;
+      running: string;
+      completed: string;
+      rejected: string;
+      error: string;
+    };
+  };
+  flux: {
+    title: string;
+    promptLabel: string;
+    promptPlaceholder: string;
+    negativeLabel: string;
+    negativePlaceholder: string;
+    sizeLabel: string;
+    stepsLabel: string;
+    seedLabel: string;
+    seedPlaceholder: string;
+    loraLabel: string;
+    loraPlaceholder: string;
+    generate: string;
+    generating: string;
+    downloadPng: string;
+    emptyGallery: string;
+    modelLabel: string;
+    historyTitle: string;
+    clearHistory: string;
+    reusePrompt: string;
+    deleteImage: string;
+    refImagesLabel: string;
+    refDropHint: string;
+    refBrowse: string;
+    refLimitError: string;
+    refSizeError: string;
+    refTypeError: string;
+  };
+  tts: {
+    title: string;
+    modelLabel: string;
+    voiceLabel: string;
+    formatLabel: string;
+    textLabel: string;
+    textPlaceholder: string;
+    presetsLabel: string;
+    cloneLabel: string;
+    cloneHint: string;
+    cloneUploaded: string;
+    cloneClear: string;
+    cloneSupported: string;
+    synthesize: string;
+    synthesizing: string;
+    downloadAudio: string;
+    historyTitle: string;
+    emptyHistory: string;
+    presets: string[];
+  };
+  settings: {
+    title: string;
+    save: string;
+    saved: string;
+    saving: string;
+    idleSection: string;
+    minutesUnit: string;
+    autoWakeTitle: string;
+    closeToTrayTitle: string;
+    notificationsSectionTitle: string;
+    notificationsTitle: string;
+    notificationSoundTitle: string;
+    testNotification: string;
+    retryRoundsLabel: string;
+    retryCooldownLabel: string;
+    secondsUnit: string;
+    driveAccountLabel: string;
+    driveStorageLabel: string;
+    drivePersistentSetup: string;
+    drivePersistentReady: string;
+    drivePersistentClear: string;
+    apiSection: string;
+    routerEndpointsLabel: string;
+    apiPort: string;
+    mcpPort: string;
+    apiKey: string;
+    apiKeyPlaceholder: string;
+    generateKey: string;
+    copyKey: string;
+    clearKey: string;
+    showKey: string;
+    hideKey: string;
+    hfDriveSection: string;
+    hfToken: string;
+    hfTokenPlaceholder: string;
+    useDriveCache: string;
+    driveCachePath: string;
+    driveStatusLabel: string;
+    driveStatusText: Record<DriveStatus, string>;
+    driveConnect: string;
+    driveRetry: string;
+    driveVerify: string;
+    driveAuthPrompt: string;
+    driveConfirmAuth: string;
+    driveCopyUrl: string;
+    guardrailsSection: string;
+    dailyCuLimit: string;
+    sessionCuLimit: string;
+    unlimitedPlaceholder: string;
+    customModelsSection: string;
+    serviceLabel: string;
+    modelNameLabel: string;
+    hfRepoLabel: string;
+    gpuLabel: string;
+    addModel: string;
+    removeModel: string;
+    noCustomModels: string;
+    languageLabel: string;
+    replayTutorial: string;
+    mcpSection: string;
+    mcpEnabledTitle: string;
+    mcpApprovalTitle: string;
+  };
+  accounts: {
+    sectionTitle: string;
+    addAccount: string;
+    importCli: string;
+    refreshAll: string;
+    activeBadge: string;
+    switch: string;
+    remove: string;
+    empty: string;
+    activeVmWarning: string;
+    dailySpent: string;
+    sessionSpent: string;
+    lastRefreshed: string;
+    oauthTitle: string;
+    oauthInstructions: string;
+    oauthOpenLink: string;
+    oauthCopyUrl: string;
+    oauthCompleteLoopback: string;
+    oauthManualLabel: string;
+    oauthManualPlaceholder: string;
+    oauthManualSubmit: string;
+    cancel: string;
+  };
+  drive: {
+    authRequiredTitle: string;
+    authRequiredBody: string;
+    openUrl: string;
+    copyUrl: string;
+    copiedUrl: string;
+    confirmAuth: string;
+    confirming: string;
+    noVmHint: string;
+    saveFirstHint: string;
+  };
+  onboarding: {
+    title: string;
+    recheck: string;
+    cliLabel: string;
+    cliOk: string;
+    cliMissing: string;
+    cliInstallCmd: string;
+    authLabel: string;
+    authOk: string;
+    authMissing: string;
+    openAccounts: string;
+    driveLabel: string;
+    driveReady: string;
+    driveBody: string;
+    drivePathLabel: string;
+    enableDrive: string;
+    enablingDrive: string;
+    skipForNow: string;
+    dismiss: string;
+    settingsCheckBtn: string;
+  };
+}
+
+export const translations: Record<Language, Translations> = {
+  tr: {
+    appName: 'Colab GPU',
+    nav: {
+      dashboard: 'Kontrol Paneli',
+      chat: 'Sohbet & Görüş',
+      flux: 'Görsel Stüdyosu',
+      tts: 'Türkçe TTS',
+      router: 'Router & API',
+      mcp: 'MCP',
+      logs: 'Günlükler',
+      settings: 'Ayarlar',
+      machines: 'Makineler & Kredi',
+    },
+    machines: {
+      title: 'Makineler & Kredi',
+      subtitle: 'Hesaptaki tüm açık Colab makineleri — bu uygulama dışında açılanlar dahil.',
+      refresh: 'Yenile',
+      lastUpdated: 'Son güncelleme',
+      empty: 'Şu anda açık makine yok.',
+      listError: 'Makine listesi alınamadı',
+      origin: { dashboard: 'Dashboard', cli: 'CLI', external: 'Harici' },
+      originHint: {
+        dashboard: 'Bu uygulamanın başlattığı servis makinesi',
+        cli: 'Bu bilgisayarda colab CLI ile başka bir adla açılmış',
+        external: 'Tarayıcı notebook’u veya başka bir cihaz/araç tarafından açılmış',
+      },
+      unnamed: 'İsimsiz runtime',
+      uptime: 'Açık kalma',
+      uptimeSeen: 'en az (ilk görülmeden beri)',
+      stop: 'Durdur',
+      stopping: 'Durduruluyor…',
+      confirmTitle: 'Makine durdurulsun mu?',
+      confirmBody: 'makinesi kapatılacak; üzerindeki çalışan işler ve kaydedilmemiş veriler kaybolur.',
+      confirmExternal: 'Bu makine bu uygulama dışında açılmış (ör. tarayıcıdaki bir notebook). O notebook’un runtime’ı kesilecek.',
+      confirmYes: 'Evet, durdur',
+      cancel: 'Vazgeç',
+      liveLoad: 'Canlı yük',
+      liveLoadHint: 'Her makinede ayrı, geçici bir kernel açıp GPU/CPU/RAM ölçer ve kapatır (notebook’un kernel’ine dokunmaz). Not: ölçüm, runtime’ı boşta sayılmaktan alıkoyabilir; sayfa kapalıyken ölçüm yapılmaz.',
+      loadPending: 'Yük ölçülüyor…',
+      loadError: 'Yük ölçülemedi',
+      loadFirstHint: 'Makinede geçici bir kernel açılıyor; ilk ölçüm birkaç saniye sürebilir.',
+      loadUpdating: 'güncelleniyor…',
+      loadOff: 'Canlı yük kapalı — açmak için üstteki “Canlı yük” anahtarını kullan.',
+      loadStale: 'eski veri',
+      retry: 'Tekrar dene',
+      updating: 'Güncelleniyor…',
+      secondsShort: 'sn',
+      gpuUtil: 'GPU',
+      vram: 'VRAM',
+      cpu: 'CPU',
+      ram: 'RAM',
+      disk: 'Disk',
+      temp: 'Sıcaklık',
+      power: 'Güç',
+      loadAvg: 'Yük ort.',
+      sampled: 'ölçüm',
+      creditTitle: 'Kredi (CU) tüketimi',
+      balance: 'Bakiye',
+      rateNow: 'Anlık hız',
+      spentInRange: 'Bu aralıkta harcanan',
+      timeLeft: 'Bu hızla biter',
+      peakRate: 'Tepe hız',
+      avgRate: 'Ort. harcama',
+      topups: 'Yüklenen',
+      range: { '24h': '24 saat', '7d': '7 gün', '30d': '30 gün' },
+      balanceChart: 'Bakiye (CU)',
+      spendChart: 'Harcama (CU / dönem)',
+      noHistory: 'Henüz yeterli geçmiş yok. Uygulama açıkken CU bakiyesi düzenli kaydedilir; grafik birkaç ölçümden sonra dolar.',
+      trackingSince: 'Takip başlangıcı',
+      showTable: 'Tablo görünümü',
+      hideTable: 'Tabloyu gizle',
+      colTime: 'Dönem',
+      colSpent: 'Harcanan',
+      colTopup: 'Yüklenen',
+      colPeak: 'Tepe hız',
+      colMachines: 'Maks. makine',
+      perHour: '/sa',
+    },
+    topbar: {
+      cuBalance: 'CU',
+      burnRate: 'Hız',
+      activeVms: 'VM',
+      apiUrl: 'API',
+      routerEndpoints: 'Yönlendirici Adresleri',
+      openaiRouter: 'OpenAI Uyumlu',
+      anthropicRouter: 'Anthropic Uyumlu',
+      compatRouter: 'Uyumlu (/v1)',
+      snippetsBtn: 'Örnekler',
+      copied: 'Kopyalandı',
+      shutdownTrigger: 'VM Durdur',
+      shutdownMenuTitle: 'Çalışan VM\'ler',
+      shutdownAllOption: 'Tüm VM\'ler',
+      shutdownSelectedBtn: 'Seçilenleri Durdur',
+      shutdownConfirmTitle: 'VM\'leri durdur',
+      shutdownConfirmBody:
+        'Seçilen Google Colab oturumları ve SSH tünelleri sonlandırılır:',
+      shutdownConfirmBtn: 'Durdurmayı Onayla',
+      cancel: 'İptal',
+      tutorialTooltip: 'Rehber',
+      refreshUsage: 'CU bilgisini yenile',
+      mockMode: 'Tarayıcı önizleme (Mock)',
+      tourMenuTitle: 'Rehber Bölümleri',
+      tourResetAll: 'Tüm Rehberi Sıfırla',
+      dailyShort: 'Günlük',
+      sessionShort: 'Oturum',
+      lastRefreshed: 'Son güncelleme',
+      guardrailTriggered: 'CU Limiti Aşıldı',
+      noAccount: 'Hesap yok',
+      switchAccount: 'Hesap değiştir',
+      switchVmWarning: 'Hesap değiştirmek için önce çalışan VM\'leri durdurun.',
+      manageAccounts: 'Hesapları Yönet',
+    },
+    status: {
+      sleeping: 'Uyuyor',
+      starting: 'Başlatılıyor',
+      running: 'Çalışıyor',
+      stopping: 'Durduruluyor',
+      error: 'Hata',
+    },
+    bootStages: {
+      idle: 'Beklemede',
+      provisioning_vm: 'VM açılıyor',
+      mounting_drive: 'Drive bağlanıyor',
+      uploading_worker: 'Worker yükleniyor',
+      installing_deps: 'Paketler kuruluyor',
+      downloading_model: 'Model indiriliyor',
+      loading_model: 'Model GPU\'ya yükleniyor',
+      opening_tunnel: 'SSH tüneli açılıyor',
+      health_check: 'Sağlık kontrolü',
+      ready: 'Hazır',
+      error: 'Hata',
+    },
+    wake: {
+      sleepingAuto: 'Servis uyuyor. İstek gönderildiğinde VM otomatik açılır.',
+      sleepingManual: 'Servis uyuyor ve otomatik uyandırma kapalı.',
+    },
+    services: {
+      qwen_vl: { title: 'Sohbet & Görüş' },
+      flux: { title: 'Görsel Üretimi' },
+      tts_tr: { title: 'Türkçe TTS' },
+      model: 'Model',
+      gpu: 'GPU',
+      highRam: 'Yüksek RAM',
+      retryGpus: 'Yedek (Retry) GPU',
+      retryAuto: 'Otomatik',
+      idleRemaining: 'Kapanmaya kalan',
+      idleSleeping: 'Boşta kapanma',
+      start: 'Başlat',
+      stop: 'Durdur',
+      starting: 'Başlatılıyor',
+      stopping: 'Durduruluyor',
+      openPlayground: 'Aç',
+      hfTokenTag: 'HF Token',
+      driveStatus: {
+        disabled: 'Drive: Kapalı',
+        configured: 'Drive: Hazır',
+        mounting: 'Drive: Bağlanıyor',
+        auth_required: 'Drive: Yetki Gerekli',
+        mounted: 'Drive: Bağlı',
+        error: 'Drive: Hata',
+        off: 'Drive: Kapalı',
+      },
+      resources: {
+        panelTitle: 'Aktif VM Kaynakları',
+        collecting: 'Kaynak bilgisi alınıyor...',
+        gpu: 'GPU',
+        vram: 'VRAM',
+        ram: 'RAM',
+        disk: 'Disk',
+        cpu: 'CPU',
+        coresUnit: 'çekirdek',
+      },
+    },
+    dashboard: {
+      title: 'Servisler',
+      apiSnippets: 'API ve CLI Örnekleri',
+      logsTitle: 'Canlı Konsol',
+      logsAll: 'Tümü',
+      logsClear: 'Temizle',
+      logsEmpty: 'Kayıt yok.',
+      logsAutoScroll: 'Otomatik kaydır',
+      logsExpand: 'Genişlet',
+      logsCollapse: 'Daralt',
+    },
+    snippets: {
+      title: 'API ve CLI Örnekleri',
+      copy: 'Kopyala',
+      copied: 'Kopyalandı',
+      chatTab: 'Sohbet',
+      fluxTab: 'Görsel',
+      ttsTab: 'Türkçe TTS',
+      codexTab: 'Codex',
+      claudeTab: 'Claude Code',
+      codexEnvLabel: 'Ortam Değişkenleri (Bash)',
+      codexConfigLabel: '~/.codex/config.toml',
+      claudeCliLabel: 'Claude Code CLI',
+      claudeSdkLabel: 'Python (anthropic SDK)',
+    },
+    logsPage: {
+      title: 'Günlükler ve Tanılama',
+      serviceFilter: 'Servis',
+      levelFilter: 'Seviye',
+      searchPlaceholder: 'Günlüklerde ara...',
+      allServices: 'Tüm Servisler',
+      allLevels: 'Tüm Seviyeler',
+      systemService: 'Sistem',
+      pauseScroll: 'Kaydırmayı Durdur',
+      resumeScroll: 'Kaydırmayı Sürdür',
+      clear: 'Temizle',
+      empty: 'Filtreye uyan kayıt bulunamadı.',
+      exportTitle: 'GitHub Issue / PR Dışa Aktarma',
+      formatLabel: 'Format',
+      formatLog: 'Düz Günlük (.log)',
+      formatJson: 'Yapısal JSON (.json)',
+      formatMarkdown: 'GitHub Issue (.md)',
+      saveFile: 'Dosyaya Kaydet',
+      copyClipboard: 'Panoya Kopyala',
+      savedTo: 'Kaydedildi:',
+      copiedClipboard: 'Panoya kopyalandı',
+      redactedCount: 'gizli alan/yol maskelendi',
+    },
+    tour: {
+      back: 'Geri',
+      next: 'İleri',
+      gotIt: 'Anladım',
+      skip: 'Atla',
+      sections: {
+        dashboard: 'Kontrol Paneli',
+        chat: 'Qwen 2.5 Sohbet',
+        flux: 'FLUX Görsel',
+        tts: 'Türkçe TTS',
+        mcp: 'MCP',
+        logs: 'Günlükler',
+        settings: 'Ayarlar',
+      },
+    },
+    chat: {
+      title: 'Sohbet & Görüş',
+      newChat: 'Yeni Sohbet',
+      untitledChat: 'Yeni Sohbet',
+      threadsToggle: 'Sohbetler',
+      rename: 'Yeniden Adlandır',
+      deleteChat: 'Sil',
+      clear: 'Temizle',
+      stopStream: 'Durdur',
+      placeholder: 'Mesaj yazın veya görsel bırakın (Enter: gönder, Shift+Enter: yeni satır)',
+      send: 'Gönder',
+      attachImage: 'Görsel Ekle',
+      dropHint: 'Görseli bırakın',
+      emptyState: 'Metin yazın veya analiz için görsel ekleyin.',
+      streaming: 'Yanıt alınıyor...',
+      systemPrompt: 'Sistem mesajı (opsiyonel)',
+      systemPromptToggle: 'Sistem',
+      temperature: 'Sıcaklık',
+      maxTokens: 'Maks. Token',
+      thinkingLabel: 'Düşünme Süreci',
+    },
+    router: {
+      title: 'API Router (OpenAI & Anthropic)',
+      authSection: 'Port ve API Anahtarı',
+    },
+    mcp: {
+      title: 'MCP Denetim ve Bağlantı',
+      enabledLabel: 'MCP Sunucusu',
+      portLabel: 'MCP Portu',
+      applyPort: 'Uygula',
+      approvalModeLabel: 'Çalıştırma Modu',
+      modeDirect: 'Doğrudan Çalıştır',
+      modeApproval: 'Onay İste',
+      httpEndpoint: 'HTTP /mcp',
+      stdioCommand: 'Stdio Komutu',
+      copySnippet: 'mcp_config.json Kopyala',
+      snippetCopied: 'Kopyalandı',
+      showSnippet: 'Yapılandırmayı Göster',
+      hideSnippet: 'Yapılandırmayı Gizle',
+      pendingTitle: 'Onay Bekleyen Çağrılar',
+      approve: 'Onayla',
+      reject: 'Reddet',
+      auditTitle: 'MCP Çağrı Kayıtları',
+      allTools: 'Tüm Araçlar',
+      allStatuses: 'Tüm Durumlar',
+      clearAudit: 'Temizle',
+      emptyAudit: 'Henüz MCP çağrısı kaydedilmedi.',
+      argumentsLabel: 'Argümanlar',
+      resultLabel: 'Sonuç',
+      replayLabel: 'Tekrar Tarifi (Replay Recipe)',
+      status: {
+        pending_approval: 'Onay Bekliyor',
+        running: 'Çalışıyor',
+        completed: 'Tamamlandı',
+        rejected: 'Reddedildi',
+        error: 'Hata',
+      },
+    },
+    flux: {
+      title: 'Görsel Stüdyosu',
+      promptLabel: 'İstem (Prompt)',
+      promptPlaceholder: 'Örn: Cinematic cyberpunk Istanbul skyline at dusk, neon reflections',
+      negativeLabel: 'Negatif İstem (Opsiyonel)',
+      negativePlaceholder: 'Örn: blurry, low quality, watermark',
+      sizeLabel: 'Çözünürlük',
+      stepsLabel: 'Adım',
+      seedLabel: 'Seed',
+      seedPlaceholder: 'Rastgele',
+      loraLabel: 'LoRA Repo (Opsiyonel)',
+      loraPlaceholder: 'kullanici/model-lora',
+      generate: 'Üret',
+      generating: 'Üretiliyor...',
+      downloadPng: 'PNG İndir',
+      emptyGallery: 'Üretilen görseller burada listelenir.',
+      modelLabel: 'Model',
+      historyTitle: 'Üretim Geçmişi',
+      clearHistory: 'Temizle',
+      reusePrompt: 'Tekrar Kullan',
+      deleteImage: 'Sil',
+      refImagesLabel: 'Referans Görseller',
+      refDropHint: 'Sürükleyip bırakın veya dosya seçin',
+      refBrowse: 'Dosya Seç',
+      refLimitError: 'En fazla {max} referans görsel eklenebilir.',
+      refSizeError: 'Her dosya en fazla {mb} MB olabilir.',
+      refTypeError: 'Yalnızca PNG, JPG veya WebP görseller desteklenir.',
+    },
+    tts: {
+      title: 'Türkçe TTS',
+      modelLabel: 'Model',
+      voiceLabel: 'Ses',
+      formatLabel: 'Format',
+      textLabel: 'Metin',
+      textPlaceholder: 'Seslendirilecek Türkçe metni yazın...',
+      presetsLabel: 'Örnek Metinler',
+      cloneLabel: 'Referans Ses (Klonlama)',
+      cloneHint: '6-15 sn WAV/MP3 yükle',
+      cloneUploaded: 'Yüklendi',
+      cloneClear: 'Kaldır',
+      cloneSupported: 'Destekler',
+      synthesize: 'Seslendir',
+      synthesizing: 'Üretiliyor...',
+      downloadAudio: 'İndir',
+      historyTitle: 'Üretilen Sesler',
+      emptyHistory: 'Üretilen ses klipleri burada listelenir.',
+      presets: [
+        'Merhaba, bugün Google Colab GPU üzerinde çalışan Türkçe ses sentezleme modelini test ediyoruz.',
+        'İstanbul Boğazı kıyısında akşam güneşi batarken martıların sesi duyuluyordu.',
+        'Yerel OpenAI uyumlu API üzerinden farklı Türkçe ses modellerini tek tıkla değiştirebilirsiniz.',
+      ],
+    },
+    settings: {
+      title: 'Ayarlar',
+      save: 'Kaydet',
+      saved: 'Kaydedildi',
+      saving: 'Kaydediliyor...',
+      idleSection: 'Boşta Kapanma Süreleri',
+      minutesUnit: 'dk',
+      autoWakeTitle: 'API isteğinde otomatik uyandır',
+      closeToTrayTitle: 'Kapatınca sistem tepsisinde çalış',
+      notificationsSectionTitle: 'Bildirimler & GPU Retry',
+      notificationsTitle: 'Masaüstü sistem bildirimleri',
+      notificationSoundTitle: 'Bildirim sesi',
+      testNotification: 'Test Et',
+      retryRoundsLabel: 'GPU Tekrar Deneme Turu',
+      retryCooldownLabel: 'Turlar Arası Cooldown',
+      secondsUnit: 'sn',
+      driveAccountLabel: 'Drive Hesabı',
+      driveStorageLabel: 'Kullanılan Hafıza',
+      drivePersistentSetup: 'Kalıcı Yetki Kur (rclone)',
+      drivePersistentReady: 'Kalıcı (0 onay)',
+      drivePersistentClear: 'Kalıcı Yetkiyi Sil',
+      apiSection: 'Yerel API Yönlendirici',
+      routerEndpointsLabel: 'Yönlendirici Adresleri',
+      apiPort: 'API Portu',
+      mcpPort: 'MCP Portu',
+      apiKey: 'Yerel API Anahtarı',
+      apiKeyPlaceholder: 'Boş bırakılırsa kimlik doğrulama kapalıdır',
+      generateKey: 'Üret',
+      copyKey: 'Kopyala',
+      clearKey: 'Temizle',
+      showKey: 'Anahtarı göster',
+      hideKey: 'Anahtarı gizle',
+      hfDriveSection: 'Hugging Face ve Drive Önbellek',
+      hfToken: 'Hugging Face Token',
+      hfTokenPlaceholder: 'hf_...',
+      useDriveCache: 'Google Drive model önbelleği',
+      driveCachePath: 'Drive önbellek yolu',
+      driveStatusLabel: 'Drive Bağlantı Durumu',
+      driveStatusText: {
+        disabled: 'Devre dışı',
+        configured: 'Yapılandırıldı',
+        mounting: 'Bağlanıyor...',
+        auth_required: 'Yetkilendirme gerekiyor',
+        mounted: 'Bağlı',
+        error: 'Hata',
+      },
+      driveConnect: 'Drive Bağla (Auth)',
+      driveRetry: 'Drive Tekrar Bağla (Auth)',
+      driveVerify: 'Drive Kontrol Et (Connect)',
+      driveAuthPrompt:
+        'Aşağıdaki bağlantıyı tarayıcıda açıp Google Drive yetkisini verin, ardından onaylayın:',
+      driveConfirmAuth: 'Drive Yetkisini Onayla',
+      driveCopyUrl: 'URL Kopyala',
+      guardrailsSection: 'CU Limitleri',
+      dailyCuLimit: 'Günlük CU Limiti',
+      sessionCuLimit: 'Oturum CU Limiti',
+      unlimitedPlaceholder: 'Limitsiz',
+      customModelsSection: 'Özel Hugging Face Modelleri',
+      serviceLabel: 'Servis',
+      modelNameLabel: 'Ad',
+      hfRepoLabel: 'HF Repo ID',
+      gpuLabel: 'GPU',
+      addModel: 'Ekle',
+      removeModel: 'Sil',
+      noCustomModels: 'Özel model eklenmedi.',
+      languageLabel: 'Dil',
+      replayTutorial: 'Rehberi Sıfırla',
+      mcpSection: 'MCP Sunucusu',
+      mcpEnabledTitle: 'MCP sunucusunu etkinleştir',
+      mcpApprovalTitle: 'MCP araç çağrılarında onay iste',
+    },
+    accounts: {
+      sectionTitle: 'Google / Colab Hesapları',
+      addAccount: '+ Hesap Ekle',
+      importCli: 'CLI Hesabını İçe Aktar',
+      refreshAll: 'Tümünü Yenile',
+      activeBadge: 'Aktif',
+      switch: 'Geç',
+      remove: 'Sil',
+      empty: 'Kayıtlı hesap yok. Başlamak için "+ Hesap Ekle" veya "CLI Hesabını İçe Aktar" kullanın.',
+      activeVmWarning:
+        'Çalışan VM varken hesap değiştirilemez ve aktif hesap silinemez. Önce aktif servisleri durdurun.',
+      dailySpent: 'Günlük',
+      sessionSpent: 'Oturum',
+      lastRefreshed: 'Yenileme',
+      oauthTitle: 'Google Hesabı Bağla (OAuth2)',
+      oauthInstructions:
+        'Tarayıcıda Google oturumunu tamamlayın. Otomatik yönlendirme çalışmazsa yönlendirme URL\'sini veya yetki kodunu aşağıya yapıştırın.',
+      oauthOpenLink: 'Yetki Bağlantısını Aç',
+      oauthCopyUrl: 'URL Kopyala',
+      oauthCompleteLoopback: 'Otomatik Girişi Tamamla (Loopback)',
+      oauthManualLabel: 'Manuel Kod veya Yönlendirme URL\'si',
+      oauthManualPlaceholder: 'http://127.0.0.1:.../callback?code=... veya yetki kodu',
+      oauthManualSubmit: 'Kodu Gönder',
+      cancel: 'İptal',
+    },
+    drive: {
+      authRequiredTitle: 'Google Drive yetkilendirmesi gerekli',
+      authRequiredBody:
+        'Yetki bağlantısını tarayıcıda açıp Drive erişimine izin verin, ardından onaylayın.',
+      openUrl: 'Bağlantıyı Aç',
+      copyUrl: 'URL Kopyala',
+      copiedUrl: 'Kopyalandı',
+      confirmAuth: 'Drive Yetkisini Onayla',
+      confirming: 'Onaylanıyor...',
+      noVmHint: 'Aktif Colab VM yok. Drive, ilk servis başlatıldığında otomatik bağlanır.',
+      saveFirstHint: 'Önce Ayarları kaydedin veya doğrudan Drive Bağla düğmesine basın.',
+    },
+    onboarding: {
+      title: 'İlk kurulum',
+      recheck: 'Tekrar Kontrol Et',
+      cliLabel: 'Colab CLI',
+      cliOk: 'Hazır',
+      cliMissing: 'Bulunamadı. Kurulum komutu:',
+      cliInstallCmd: 'uv tool install google-colab-cli',
+      authLabel: 'Colab Hesabı',
+      authOk: 'Bağlı',
+      authMissing: 'Hesap bağlı değil. Ayarlardan bir Google hesabı ekleyin.',
+      openAccounts: 'Hesap Ayarlarını Aç',
+      driveLabel: 'Google Drive model önbelleği (Önerilen)',
+      driveReady: 'Etkin',
+      driveBody:
+        'Model ağırlıklarını Google Drive üzerinde saklayarak sonraki Colab oturumlarında yeniden indirmeyi önler.',
+      drivePathLabel: 'Drive önbellek yolu',
+      enableDrive: 'Drive Önbelleğini Aç',
+      enablingDrive: 'Kaydediliyor...',
+      skipForNow: 'Şimdilik Atla',
+      dismiss: 'Kapat',
+      settingsCheckBtn: 'Kurulum Kontrolü',
+    },
+  },
+  en: {
+    appName: 'Colab GPU',
+    nav: {
+      dashboard: 'Dashboard',
+      chat: 'Chat & Vision',
+      flux: 'Image Studio',
+      tts: 'Turkish TTS',
+      router: 'Router & API',
+      mcp: 'MCP',
+      logs: 'Logs',
+      settings: 'Settings',
+      machines: 'Machines & Credits',
+    },
+    machines: {
+      title: 'Machines & Credits',
+      subtitle: 'Every open Colab machine on the account — including ones opened outside this app.',
+      refresh: 'Refresh',
+      lastUpdated: 'Last updated',
+      empty: 'No machines are running right now.',
+      listError: 'Could not list machines',
+      origin: { dashboard: 'Dashboard', cli: 'CLI', external: 'External' },
+      originHint: {
+        dashboard: 'Service machine started by this app',
+        cli: 'Opened on this computer with the colab CLI under another name',
+        external: 'Opened by a browser notebook or another device/tool',
+      },
+      unnamed: 'Unnamed runtime',
+      uptime: 'Uptime',
+      uptimeSeen: 'at least (since first seen)',
+      stop: 'Stop',
+      stopping: 'Stopping…',
+      confirmTitle: 'Stop this machine?',
+      confirmBody: 'will be shut down; running work and unsaved data on it will be lost.',
+      confirmExternal: 'This machine was opened outside this app (e.g. a notebook in the browser). That notebook’s runtime will be disconnected.',
+      confirmYes: 'Yes, stop it',
+      cancel: 'Cancel',
+      liveLoad: 'Live load',
+      liveLoadHint: 'Opens a separate, temporary kernel on each machine to sample GPU/CPU/RAM, then shuts it down (the notebook’s own kernel is untouched). Note: sampling may keep a runtime from counting as idle; nothing is sampled while this page is closed.',
+      loadPending: 'Sampling load…',
+      loadError: 'Could not sample load',
+      loadFirstHint: 'Opening a temporary kernel on the machine; the first sample can take a few seconds.',
+      loadUpdating: 'updating…',
+      loadOff: 'Live load is off — use the “Live load” switch above to turn it on.',
+      loadStale: 'stale',
+      retry: 'Retry',
+      updating: 'Updating…',
+      secondsShort: 's',
+      gpuUtil: 'GPU',
+      vram: 'VRAM',
+      cpu: 'CPU',
+      ram: 'RAM',
+      disk: 'Disk',
+      temp: 'Temp',
+      power: 'Power',
+      loadAvg: 'Load avg',
+      sampled: 'sampled',
+      creditTitle: 'Credit (CU) consumption',
+      balance: 'Balance',
+      rateNow: 'Current rate',
+      spentInRange: 'Spent in range',
+      timeLeft: 'Runs out in',
+      peakRate: 'Peak rate',
+      avgRate: 'Avg spend',
+      topups: 'Topped up',
+      range: { '24h': '24 hours', '7d': '7 days', '30d': '30 days' },
+      balanceChart: 'Balance (CU)',
+      spendChart: 'Spend (CU per period)',
+      noHistory: 'Not enough history yet. The CU balance is recorded regularly while the app is open; the chart fills after a few samples.',
+      trackingSince: 'Tracking since',
+      showTable: 'Table view',
+      hideTable: 'Hide table',
+      colTime: 'Period',
+      colSpent: 'Spent',
+      colTopup: 'Topped up',
+      colPeak: 'Peak rate',
+      colMachines: 'Max machines',
+      perHour: '/h',
+    },
+    topbar: {
+      cuBalance: 'CU',
+      burnRate: 'Rate',
+      activeVms: 'VMs',
+      apiUrl: 'API',
+      routerEndpoints: 'Router Endpoints',
+      openaiRouter: 'OpenAI Router',
+      anthropicRouter: 'Anthropic Router',
+      compatRouter: 'Legacy (/v1)',
+      snippetsBtn: 'Snippets',
+      copied: 'Copied',
+      shutdownTrigger: 'Stop VMs',
+      shutdownMenuTitle: 'Running VMs',
+      shutdownAllOption: 'All VMs',
+      shutdownSelectedBtn: 'Stop Selected',
+      shutdownConfirmTitle: 'Stop VMs',
+      shutdownConfirmBody:
+        'The following Google Colab sessions and SSH tunnels will be stopped:',
+      shutdownConfirmBtn: 'Confirm Stop',
+      cancel: 'Cancel',
+      tutorialTooltip: 'Tour',
+      refreshUsage: 'Refresh CU usage',
+      mockMode: 'Browser preview (Mock)',
+      tourMenuTitle: 'Tour Sections',
+      tourResetAll: 'Reset All Tours',
+      dailyShort: 'Daily',
+      sessionShort: 'Session',
+      lastRefreshed: 'Refreshed',
+      guardrailTriggered: 'Guardrail Triggered',
+      noAccount: 'No account',
+      switchAccount: 'Switch account',
+      switchVmWarning: 'Stop active VMs before switching accounts.',
+      manageAccounts: 'Manage Accounts',
+    },
+    status: {
+      sleeping: 'Sleeping',
+      starting: 'Starting',
+      running: 'Running',
+      stopping: 'Stopping',
+      error: 'Error',
+    },
+    bootStages: {
+      idle: 'Idle',
+      provisioning_vm: 'Provisioning VM',
+      mounting_drive: 'Mounting Drive',
+      uploading_worker: 'Uploading worker',
+      installing_deps: 'Installing packages',
+      downloading_model: 'Downloading model',
+      loading_model: 'Loading model to GPU',
+      opening_tunnel: 'Opening SSH tunnel',
+      health_check: 'Health check',
+      ready: 'Ready',
+      error: 'Error',
+    },
+    wake: {
+      sleepingAuto: 'Service is sleeping. Sending a request boots the VM.',
+      sleepingManual: 'Service is sleeping and auto-wake is off.',
+    },
+    services: {
+      qwen_vl: { title: 'Chat & Vision' },
+      flux: { title: 'Image Studio' },
+      tts_tr: { title: 'Turkish TTS' },
+      model: 'Model',
+      gpu: 'GPU',
+      highRam: 'High-RAM',
+      retryGpus: 'Retry GPUs',
+      retryAuto: 'Auto',
+      idleRemaining: 'Stops in',
+      idleSleeping: 'Idle timeout',
+      start: 'Start',
+      stop: 'Stop',
+      starting: 'Starting',
+      stopping: 'Stopping',
+      openPlayground: 'Open',
+      hfTokenTag: 'HF Token',
+      driveStatus: {
+        disabled: 'Drive: Disabled',
+        configured: 'Drive: Ready',
+        mounting: 'Drive: Mounting',
+        auth_required: 'Drive: Auth Req',
+        mounted: 'Drive: Mounted',
+        error: 'Drive: Error',
+        off: 'Drive: Off',
+      },
+      resources: {
+        panelTitle: 'Active VM Resources',
+        collecting: 'Collecting telemetry...',
+        gpu: 'GPU',
+        vram: 'VRAM',
+        ram: 'RAM',
+        disk: 'Disk',
+        cpu: 'CPU',
+        coresUnit: 'cores',
+      },
+    },
+    dashboard: {
+      title: 'Services',
+      apiSnippets: 'API & CLI Snippets',
+      logsTitle: 'Live Console',
+      logsAll: 'All',
+      logsClear: 'Clear',
+      logsEmpty: 'No logs yet.',
+      logsAutoScroll: 'Auto-scroll',
+      logsExpand: 'Expand',
+      logsCollapse: 'Collapse',
+    },
+    snippets: {
+      title: 'API & CLI Snippets',
+      copy: 'Copy',
+      copied: 'Copied',
+      chatTab: 'Chat',
+      fluxTab: 'Image',
+      ttsTab: 'Turkish TTS',
+      codexTab: 'Codex',
+      claudeTab: 'Claude Code',
+      codexEnvLabel: 'Environment (Bash)',
+      codexConfigLabel: '~/.codex/config.toml',
+      claudeCliLabel: 'Claude Code CLI',
+      claudeSdkLabel: 'Python (anthropic SDK)',
+    },
+    logsPage: {
+      title: 'Logs and Diagnostics',
+      serviceFilter: 'Service',
+      levelFilter: 'Level',
+      searchPlaceholder: 'Search logs...',
+      allServices: 'All Services',
+      allLevels: 'All Levels',
+      systemService: 'System',
+      pauseScroll: 'Pause Scroll',
+      resumeScroll: 'Resume Scroll',
+      clear: 'Clear',
+      empty: 'No matching log entries.',
+      exportTitle: 'Export for GitHub Issues / PRs',
+      formatLabel: 'Format',
+      formatLog: 'Plain Log (.log)',
+      formatJson: 'Structured JSON (.json)',
+      formatMarkdown: 'GitHub Issue (.md)',
+      saveFile: 'Save to File',
+      copyClipboard: 'Copy to Clipboard',
+      savedTo: 'Saved to:',
+      copiedClipboard: 'Copied to clipboard',
+      redactedCount: 'secrets/paths redacted',
+    },
+    tour: {
+      back: 'Back',
+      next: 'Next',
+      gotIt: 'Got it',
+      skip: 'Skip',
+      sections: {
+        dashboard: 'Dashboard',
+        chat: 'Qwen 2.5 Chat',
+        flux: 'FLUX Image',
+        tts: 'Turkish TTS',
+        mcp: 'MCP',
+        logs: 'Logs',
+        settings: 'Settings',
+      },
+    },
+    chat: {
+      title: 'Chat & Vision',
+      newChat: 'New Chat',
+      untitledChat: 'New Chat',
+      threadsToggle: 'Threads',
+      rename: 'Rename',
+      deleteChat: 'Delete',
+      clear: 'Clear',
+      stopStream: 'Stop',
+      placeholder: 'Type a message or drop an image (Enter to send, Shift+Enter for newline)',
+      send: 'Send',
+      attachImage: 'Attach Image',
+      dropHint: 'Drop image here',
+      emptyState: 'Send a prompt or attach an image for analysis.',
+      streaming: 'Receiving response...',
+      systemPrompt: 'System prompt (optional)',
+      systemPromptToggle: 'System',
+      temperature: 'Temperature',
+      maxTokens: 'Max Tokens',
+      thinkingLabel: 'Thinking Process',
+    },
+    router: {
+      title: 'API Router (OpenAI & Anthropic)',
+      authSection: 'Port & API Key',
+    },
+    mcp: {
+      title: 'MCP Audit and Connection',
+      enabledLabel: 'MCP Server',
+      portLabel: 'MCP Port',
+      applyPort: 'Apply',
+      approvalModeLabel: 'Execution Mode',
+      modeDirect: 'Auto-Run',
+      modeApproval: 'Require Approval',
+      httpEndpoint: 'HTTP /mcp',
+      stdioCommand: 'Stdio Command',
+      copySnippet: 'Copy mcp_config.json',
+      snippetCopied: 'Copied',
+      showSnippet: 'Show Config',
+      hideSnippet: 'Hide Config',
+      pendingTitle: 'Pending Approvals',
+      approve: 'Approve',
+      reject: 'Reject',
+      auditTitle: 'MCP Tool Calls',
+      allTools: 'All Tools',
+      allStatuses: 'All Statuses',
+      clearAudit: 'Clear',
+      emptyAudit: 'No MCP tool calls recorded yet.',
+      argumentsLabel: 'Arguments',
+      resultLabel: 'Result',
+      replayLabel: 'Replay Recipe',
+      status: {
+        pending_approval: 'Pending Approval',
+        running: 'Running',
+        completed: 'Completed',
+        rejected: 'Rejected',
+        error: 'Error',
+      },
+    },
+    flux: {
+      title: 'Image Studio',
+      promptLabel: 'Prompt',
+      promptPlaceholder: 'e.g. Cinematic cyberpunk Istanbul skyline at dusk, neon reflections',
+      negativeLabel: 'Negative Prompt (Optional)',
+      negativePlaceholder: 'e.g. blurry, low quality, watermark',
+      sizeLabel: 'Resolution',
+      stepsLabel: 'Steps',
+      seedLabel: 'Seed',
+      seedPlaceholder: 'Random',
+      loraLabel: 'LoRA Repo (Optional)',
+      loraPlaceholder: 'user/model-lora',
+      generate: 'Generate',
+      generating: 'Generating...',
+      downloadPng: 'Download PNG',
+      emptyGallery: 'Generated images appear here.',
+      modelLabel: 'Model',
+      historyTitle: 'Generation History',
+      clearHistory: 'Clear',
+      reusePrompt: 'Reuse',
+      deleteImage: 'Delete',
+      refImagesLabel: 'Reference Images',
+      refDropHint: 'Drop images here or browse',
+      refBrowse: 'Browse',
+      refLimitError: 'Maximum {max} reference images allowed.',
+      refSizeError: 'Each file must be under {mb} MB.',
+      refTypeError: 'Only PNG, JPG, or WebP images are supported.',
+    },
+    tts: {
+      title: 'Turkish TTS',
+      modelLabel: 'Model',
+      voiceLabel: 'Voice',
+      formatLabel: 'Format',
+      textLabel: 'Text',
+      textPlaceholder: 'Enter Turkish text to synthesize...',
+      presetsLabel: 'Sample Presets',
+      cloneLabel: 'Reference Audio (Clone)',
+      cloneHint: 'Upload 6-15s WAV/MP3',
+      cloneUploaded: 'Uploaded',
+      cloneClear: 'Remove',
+      cloneSupported: 'Supported',
+      synthesize: 'Synthesize',
+      synthesizing: 'Synthesizing...',
+      downloadAudio: 'Download',
+      historyTitle: 'Generated Clips',
+      emptyHistory: 'Synthesized audio clips appear here.',
+      presets: [
+        'Merhaba, bugün Google Colab GPU üzerinde çalışan Türkçe ses sentezleme modelini test ediyoruz.',
+        'İstanbul Boğazı kıyısında akşam güneşi batarken martıların sesi duyuluyordu.',
+        'Yerel OpenAI uyumlu API üzerinden farklı Türkçe ses modellerini tek tıkla değiştirebilirsiniz.',
+      ],
+    },
+    settings: {
+      title: 'Settings',
+      save: 'Save',
+      saved: 'Saved',
+      saving: 'Saving...',
+      idleSection: 'Idle Timeouts',
+      minutesUnit: 'min',
+      autoWakeTitle: 'Auto-wake on API request',
+      closeToTrayTitle: 'Keep running in system tray',
+      notificationsSectionTitle: 'Notifications & GPU Retry',
+      notificationsTitle: 'Desktop system notifications',
+      notificationSoundTitle: 'Notification sound',
+      testNotification: 'Test',
+      retryRoundsLabel: 'GPU Retry Rounds',
+      retryCooldownLabel: 'Round Cooldown',
+      secondsUnit: 'sec',
+      driveAccountLabel: 'Drive Account',
+      driveStorageLabel: 'Storage Used',
+      drivePersistentSetup: 'Set up Permanent Auth (rclone)',
+      drivePersistentReady: 'Permanent (0 prompts)',
+      drivePersistentClear: 'Clear Permanent Auth',
+      apiSection: 'Local API Router',
+      routerEndpointsLabel: 'Router URLs',
+      apiPort: 'API Port',
+      mcpPort: 'MCP Port',
+      apiKey: 'Local API Key',
+      apiKeyPlaceholder: 'Leave empty for open localhost access',
+      generateKey: 'Generate',
+      copyKey: 'Copy',
+      clearKey: 'Clear',
+      showKey: 'Show key',
+      hideKey: 'Hide key',
+      hfDriveSection: 'Hugging Face and Drive Cache',
+      hfToken: 'Hugging Face Token',
+      hfTokenPlaceholder: 'hf_...',
+      useDriveCache: 'Google Drive model cache',
+      driveCachePath: 'Drive cache path',
+      driveStatusLabel: 'Drive Connection Status',
+      driveStatusText: {
+        disabled: 'Disabled',
+        configured: 'Configured',
+        mounting: 'Mounting...',
+        auth_required: 'Authorization required',
+        mounted: 'Mounted',
+        error: 'Error',
+      },
+      driveConnect: 'Connect Drive (rclone)',
+      driveRetry: 'Retry Drive (Connect)',
+      driveVerify: 'Reconnect Drive',
+      driveAuthPrompt:
+        'Open the authorization link below in your browser, grant Google Drive access, then confirm:',
+      driveConfirmAuth: 'Confirm Drive Authorized',
+      driveCopyUrl: 'Copy URL',
+      guardrailsSection: 'CU Limits',
+      dailyCuLimit: 'Daily CU Limit',
+      sessionCuLimit: 'Session CU Limit',
+      unlimitedPlaceholder: 'Unlimited',
+      customModelsSection: 'Custom Hugging Face Models',
+      serviceLabel: 'Service',
+      modelNameLabel: 'Name',
+      hfRepoLabel: 'HF Repo ID',
+      gpuLabel: 'GPU',
+      addModel: 'Add',
+      removeModel: 'Remove',
+      noCustomModels: 'No custom models added.',
+      languageLabel: 'Language',
+      replayTutorial: 'Reset All Tours',
+      mcpSection: 'MCP Server',
+      mcpEnabledTitle: 'Enable MCP server',
+      mcpApprovalTitle: 'Require approval for MCP tool calls',
+    },
+    accounts: {
+      sectionTitle: 'Google / Colab Accounts',
+      addAccount: '+ Add Account',
+      importCli: 'Import CLI Account',
+      refreshAll: 'Refresh All CU',
+      activeBadge: 'Active',
+      switch: 'Switch',
+      remove: 'Remove',
+      empty: 'No accounts configured yet. Click "+ Add Account" or "Import CLI Account" to get started.',
+      activeVmWarning:
+        'Active VMs are running. Stop active services before switching accounts or removing the active account.',
+      dailySpent: 'Daily',
+      sessionSpent: 'Session',
+      lastRefreshed: 'Refreshed',
+      oauthTitle: 'Connect Google Account (OAuth2)',
+      oauthInstructions:
+        'Complete sign-in in your browser. Use automatic loopback completion or paste the redirect URL / authorization code below.',
+      oauthOpenLink: 'Open Auth Link',
+      oauthCopyUrl: 'Copy URL',
+      oauthCompleteLoopback: 'Complete Automatic Sign-In (Loopback)',
+      oauthManualLabel: 'Manual Code or Redirect URL',
+      oauthManualPlaceholder: 'http://127.0.0.1:.../callback?code=... or auth code',
+      oauthManualSubmit: 'Submit Code',
+      cancel: 'Cancel',
+    },
+    drive: {
+      authRequiredTitle: 'Google Drive authorization required',
+      authRequiredBody:
+        'Open the Google authorization link below, allow Drive access, then click Confirm.',
+      openUrl: 'Open URL',
+      copyUrl: 'Copy URL',
+      copiedUrl: 'Copied',
+      confirmAuth: 'Confirm Drive Authorized',
+      confirming: 'Confirming...',
+      noVmHint: 'No active Colab VM is running. Drive mounts automatically on next service start.',
+      saveFirstHint: 'Save Settings or click Connect Drive to enable and arm Drive cache.',
+    },
+    onboarding: {
+      title: 'Initial setup',
+      recheck: 'Re-check',
+      cliLabel: 'Colab CLI',
+      cliOk: 'Ready',
+      cliMissing: 'Not found. Install with:',
+      cliInstallCmd: 'uv tool install google-colab-cli',
+      authLabel: 'Colab Account',
+      authOk: 'Connected',
+      authMissing: 'No account linked. Add a Google account in Settings.',
+      openAccounts: 'Open Account Settings',
+      driveLabel: 'Google Drive model cache (Recommended)',
+      driveReady: 'Enabled',
+      driveBody:
+        'Caches downloaded model weights on Google Drive so subsequent Colab sessions skip full downloads.',
+      drivePathLabel: 'Drive cache path',
+      enableDrive: 'Enable Drive Cache',
+      enablingDrive: 'Saving...',
+      skipForNow: 'Skip for now',
+      dismiss: 'Dismiss',
+      settingsCheckBtn: 'Setup Check',
+    },
+  },
+};

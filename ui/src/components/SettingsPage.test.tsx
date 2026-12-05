@@ -1,0 +1,839 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { SettingsPage } from './SettingsPage';
+import { translations } from '../i18n/translations';
+import type {
+  AppConfig,
+  ColabAccountSummary,
+  DriveConnectionState,
+  DriveStatus,
+  OAuthPendingInfo,
+} from '../types/api';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    api_port: 8765,
+    api_key: null,
+    auto_wake: true,
+    close_to_tray: true,
+    hf_token: null,
+    use_drive_cache: false,
+    drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+    daily_cu_limit: 50,
+    session_cu_limit: 20,
+    language: 'en',
+    tutorial_completed: true,
+    tutorial_sha: null,
+    completed_tour_sections: [],
+    mcp_enabled: true,
+    mcp_port: 8766,
+    mcp_require_approval: false,
+    services: {
+      qwen_vl: {
+        selected_model_id: 'qwen25-vl-7b-abliterated',
+        gpu: 'T4',
+        high_mem: false,
+        idle_timeout_minutes: 15,
+        local_port: 18001,
+      },
+      flux: {
+        selected_model_id: 'flux-1-dev-bnb-4bit',
+        gpu: 'L4',
+        high_mem: false,
+        idle_timeout_minutes: 10,
+        local_port: 18002,
+      },
+      tts_tr: {
+        selected_model_id: 'coqui-xtts-v2-tr',
+        gpu: 'T4',
+        high_mem: false,
+        idle_timeout_minutes: 15,
+        local_port: 18003,
+      },
+    },
+    custom_models: [],
+    ...overrides,
+  };
+}
+
+function makeAccounts(): ColabAccountSummary[] {
+  return [
+    {
+      id: 'acc-1',
+      email: 'acca@example.com',
+      label: 'Primary',
+      added_at: '2026-11-28T10:00:00Z',
+      is_active: true,
+      usage: {
+        balance_cu: 98.4,
+        usage_rate_per_hour: 1.96,
+        active_assignments: 1,
+        session_cu_spent: 2.1,
+        daily_cu_spent: 5.4,
+        daily_date: '2026-11-28',
+        last_updated_at: '2026-11-28T12:00:00Z',
+        last_refreshed_at: '2026-11-28T12:05:00Z',
+        account_id: 'acc-1',
+        guardrail_triggered: false,
+        guardrail_reason: null,
+        raw_output: null,
+      },
+    },
+    {
+      id: 'acc-2',
+      email: 'accb@example.com',
+      label: 'Backup',
+      added_at: '2026-11-28T11:00:00Z',
+      is_active: false,
+      usage: {
+        balance_cu: 31.2,
+        usage_rate_per_hour: 0.0,
+        active_assignments: 0,
+        session_cu_spent: 0.0,
+        daily_cu_spent: 0.8,
+        daily_date: '2026-11-28',
+        last_updated_at: '2026-11-28T11:30:00Z',
+        last_refreshed_at: '2026-11-28T11:35:00Z',
+        account_id: 'acc-2',
+        guardrail_triggered: false,
+        guardrail_reason: null,
+        raw_output: null,
+      },
+    },
+  ];
+}
+
+describe('SettingsPage (R3 Drive & R4 Multi-Account)', () => {
+  const t = translations.en;
+
+  it('preserves E2E selector invariants and toggles/saves Drive cache config', async () => {
+    const user = userEvent.setup();
+    const onSaveConfig = vi.fn().mockResolvedValue(undefined);
+
+    const { container } = render(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: false })}
+        driveState={{
+          drive_status: 'disabled',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        accounts={makeAccounts()}
+        activeAccountId="acc-1"
+        t={t}
+        onSaveConfig={onSaveConfig}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    // Save button is the very first button.btn-primary on the page
+    const primaryButtons = container.querySelectorAll('button.btn-primary');
+    expect(primaryButtons.length).toBeGreaterThanOrEqual(1);
+    expect(primaryButtons[0]).toHaveTextContent('Save');
+
+    // Drive card has one switch and drive_cache_path is its last input.input
+    const cards = Array.from(container.querySelectorAll('div.card'));
+    const driveCard = cards.find((c) => c.textContent?.includes('Google Drive'));
+    expect(driveCard).toBeDefined();
+    const switches = driveCard!.querySelectorAll('button.switch');
+    expect(switches).toHaveLength(1);
+    const driveInputs = driveCard!.querySelectorAll('input.input');
+    const pathInput = driveInputs[driveInputs.length - 1] as HTMLInputElement;
+    expect(pathInput).toBeDisabled();
+
+    await user.click(switches[0]);
+    expect(pathInput).toBeEnabled();
+
+    await user.clear(pathInput);
+    await user.type(pathInput, '/content/drive/MyDrive/custom-cache');
+    await user.click(primaryButtons[0]);
+
+    await waitFor(() => {
+      expect(onSaveConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          use_drive_cache: true,
+          drive_cache_path: '/content/drive/MyDrive/custom-cache',
+        })
+      );
+    });
+  });
+
+  it('renders all 5 DriveStatus states, connectDrive, auth_required URL, confirmDriveAuth, and drive_error', async () => {
+    const user = userEvent.setup();
+    const onConnectDrive = vi.fn().mockResolvedValue(undefined);
+    const onConfirmDriveAuth = vi.fn().mockResolvedValue(undefined);
+
+    const statuses: DriveStatus[] = [
+      'disabled',
+      'configured',
+      'mounting',
+      'auth_required',
+      'mounted',
+      'error',
+    ];
+    const { rerender } = render(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: true })}
+        driveState={{
+          drive_status: 'disabled',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+        onConfirmDriveAuth={onConfirmDriveAuth}
+      />
+    );
+
+    for (const st of statuses) {
+      const driveState: DriveConnectionState = {
+        drive_status: st,
+        drive_auth_url:
+          st === 'auth_required' ? 'https://accounts.google.com/o/oauth2/auth?mock=1' : null,
+        drive_error: st === 'error' ? 'Drive mount failed: permission denied' : null,
+        drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+      };
+      rerender(
+        <SettingsPage
+          config={makeConfig({ use_drive_cache: true })}
+          driveState={driveState}
+          t={t}
+          onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+          onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+          onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+          onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+          onConnectDrive={onConnectDrive}
+          onConfirmDriveAuth={onConfirmDriveAuth}
+        />
+      );
+      expect(screen.getByTestId('drive-status-badge')).toHaveTextContent(
+        t.settings.driveStatusText[st]
+      );
+    }
+
+    // Verify error box when error status is active
+    expect(screen.getByTestId('drive-error-box')).toHaveTextContent(
+      'Drive mount failed: permission denied'
+    );
+    await user.click(screen.getByRole('button', { name: /Retry Drive/i }));
+    expect(onConnectDrive).toHaveBeenCalledTimes(1);
+
+    // Switch to auth_required and confirm auth URL + confirmDriveAuth
+    rerender(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: true })}
+        driveState={{
+          drive_status: 'auth_required',
+          drive_auth_url: 'https://accounts.google.com/o/oauth2/auth?mock=1',
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+        onConfirmDriveAuth={onConfirmDriveAuth}
+      />
+    );
+
+    const authLink = screen.getByRole('link', {
+      name: 'https://accounts.google.com/o/oauth2/auth?mock=1',
+    });
+    expect(authLink).toHaveAttribute('href', 'https://accounts.google.com/o/oauth2/auth?mock=1');
+
+    await user.click(screen.getByRole('button', { name: /Confirm Drive Authorized/i }));
+    expect(onConfirmDriveAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('displays per-account CU isolation and supports loopback + manual OAuth add, import CLI, refresh all, switch, and remove', async () => {
+    const user = userEvent.setup();
+    const pendingInfo: OAuthPendingInfo = {
+      auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=teststate',
+      state: 'teststate',
+      redirect_uri: 'http://127.0.0.1:43210/callback',
+    };
+
+    const onStartAddAccount = vi.fn().mockResolvedValue(pendingInfo);
+    const onCompleteAddAccount = vi.fn().mockResolvedValue(makeAccounts()[0]);
+    const onImportCliAccount = vi.fn().mockResolvedValue(makeAccounts()[1]);
+    const onRefreshAllAccountsUsage = vi.fn().mockResolvedValue(makeAccounts());
+    const onSwitchAccount = vi.fn().mockResolvedValue(undefined);
+    const onRemoveAccount = vi.fn().mockResolvedValue(undefined);
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    render(
+      <SettingsPage
+        config={makeConfig()}
+        accounts={makeAccounts()}
+        activeAccountId="acc-1"
+        activeVms={0}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onStartAddAccount={onStartAddAccount}
+        onCompleteAddAccount={onCompleteAddAccount}
+        onImportCliAccount={onImportCliAccount}
+        onRefreshAllAccountsUsage={onRefreshAllAccountsUsage}
+        onSwitchAccount={onSwitchAccount}
+        onRemoveAccount={onRemoveAccount}
+      />
+    );
+
+    const row1 = screen.getByTestId('account-row-acc-1');
+    const row2 = screen.getByTestId('account-row-acc-2');
+    expect(row1).toHaveTextContent('acca@example.com');
+    expect(row1).toHaveTextContent('98.4 CU');
+    expect(row1).toHaveTextContent('1.96 CU/hr');
+    expect(row1).toHaveTextContent('Daily: 5.4');
+    expect(row1).toHaveTextContent('Session: 2.1');
+    expect(row1).toHaveTextContent('Active');
+
+    expect(row2).toHaveTextContent('accb@example.com');
+    expect(row2).toHaveTextContent('31.2 CU');
+    expect(row2).toHaveTextContent('0.00 CU/hr');
+    expect(row2).toHaveTextContent('Daily: 0.8');
+
+    // Contiguous "Add Account" button required by E2E
+    const addBtn = screen.getByRole('button', { name: /add account/i });
+    await user.click(addBtn);
+    expect(onStartAddAccount).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith(
+      pendingInfo.auth_url,
+      '_blank',
+      'noopener,noreferrer'
+    );
+
+    // Loopback completion
+    await user.click(screen.getByRole('button', { name: /Complete Automatic Sign-In/i }));
+    expect(onCompleteAddAccount).toHaveBeenCalledWith(null);
+
+    // Re-open and test manual fallback submission
+    await user.click(addBtn);
+    const manualInput = screen.getByPlaceholderText(t.accounts.oauthManualPlaceholder);
+    await user.type(manualInput, 'http://127.0.0.1:43210/callback?code=authcode123&state=teststate');
+    await user.click(screen.getByRole('button', { name: t.accounts.oauthManualSubmit }));
+    expect(onCompleteAddAccount).toHaveBeenCalledWith(
+      'http://127.0.0.1:43210/callback?code=authcode123&state=teststate'
+    );
+
+    // Import CLI, Refresh All CU, Switch, Remove
+    await user.click(screen.getByRole('button', { name: /Import CLI Account/i }));
+    expect(onImportCliAccount).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: /Refresh All CU/i }));
+    expect(onRefreshAllAccountsUsage).toHaveBeenCalledTimes(1);
+
+    const switchButtons = screen.getAllByRole('button', { name: t.accounts.switch });
+    expect(switchButtons[0]).toBeDisabled();
+    expect(switchButtons[1]).toBeEnabled();
+    await user.click(switchButtons[1]);
+    expect(onSwitchAccount).toHaveBeenCalledWith('acc-2');
+
+    const removeButtons = screen.getAllByRole('button', { name: t.accounts.remove });
+    await user.click(removeButtons[1]);
+    expect(onRemoveAccount).toHaveBeenCalledWith('acc-2');
+
+    openSpy.mockRestore();
+  });
+
+  it('shows active VM warning banner and surfaces backend active-VM rejection on remove/switch', async () => {
+    const user = userEvent.setup();
+    const onRemoveAccount = vi
+      .fn()
+      .mockRejectedValue(
+        new Error('Cannot remove the active account while services are active (qwen_vl).')
+      );
+
+    render(
+      <SettingsPage
+        config={makeConfig()}
+        accounts={makeAccounts()}
+        activeAccountId="acc-1"
+        activeVms={1}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onRemoveAccount={onRemoveAccount}
+      />
+    );
+
+    expect(screen.getByTestId('accounts-vm-warning')).toHaveTextContent(t.accounts.activeVmWarning);
+    const removeButtons = screen.getAllByRole('button', { name: t.accounts.remove });
+    await user.click(removeButtons[0]);
+
+    expect(await screen.findByTestId('accounts-error-box')).toHaveTextContent(
+      'Cannot remove the active account while services are active (qwen_vl).'
+    );
+  });
+
+  it('preserves unsaved draft edits across identical config object references and syncs genuine updates', async () => {
+    const user = userEvent.setup();
+    const initialConfig = makeConfig({ use_drive_cache: false });
+    const onSaveConfig = vi.fn().mockResolvedValue(undefined);
+
+    const { container, rerender } = render(
+      <SettingsPage
+        config={initialConfig}
+        t={t}
+        onSaveConfig={onSaveConfig}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    const driveCard = Array.from(container.querySelectorAll('div.card')).find((c) =>
+      c.textContent?.includes('Google Drive')
+    )!;
+    const driveSwitch = driveCard.querySelector('button.switch')!;
+    const driveInputs = driveCard.querySelectorAll('input.input');
+    const pathInput = driveInputs[driveInputs.length - 1] as HTMLInputElement;
+
+    await user.click(driveSwitch);
+    await user.clear(pathInput);
+    await user.type(pathInput, '/content/drive/MyDrive/unsaved-edit');
+    expect(pathInput.value).toBe('/content/drive/MyDrive/unsaved-edit');
+
+    // Rerender with a new object reference holding identical config values (simulates poll)
+    rerender(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: false })}
+        t={t}
+        onSaveConfig={onSaveConfig}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(pathInput.value).toBe('/content/drive/MyDrive/unsaved-edit');
+    expect(driveSwitch).toHaveClass('on');
+
+    // Genuine backend config update still syncs draft
+    rerender(
+      <SettingsPage
+        config={makeConfig({
+          use_drive_cache: true,
+          drive_cache_path: '/content/drive/MyDrive/saved-from-backend',
+        })}
+        t={t}
+        onSaveConfig={onSaveConfig}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(pathInput.value).toBe('/content/drive/MyDrive/saved-from-backend');
+  });
+
+  it('keeps manual submit and cancel enabled while loopback OAuth is waiting and supersedes stale loopback promise', async () => {
+    const user = userEvent.setup();
+    const pendingInfo: OAuthPendingInfo = {
+      auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=loopback',
+      state: 'loopback',
+      redirect_uri: 'http://127.0.0.1:43210/callback',
+    };
+
+    let rejectLoopback!: (err: Error) => void;
+    let resolveManual!: (acc: ColabAccountSummary) => void;
+
+    const onStartAddAccount = vi.fn().mockResolvedValue(pendingInfo);
+    const onCompleteAddAccount = vi.fn((code?: string | null) => {
+      if (code == null) {
+        return new Promise<ColabAccountSummary>((_, reject) => {
+          rejectLoopback = reject;
+        });
+      }
+      return new Promise<ColabAccountSummary>((resolve) => {
+        resolveManual = resolve;
+      });
+    });
+
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    render(
+      <SettingsPage
+        config={makeConfig()}
+        accounts={makeAccounts()}
+        activeAccountId="acc-1"
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onStartAddAccount={onStartAddAccount}
+        onCompleteAddAccount={onCompleteAddAccount}
+      />
+    );
+
+    // 1. Manual submit supersedes in-flight loopback
+    await user.click(screen.getByRole('button', { name: /add account/i }));
+    const loopbackBtn = screen.getByRole('button', { name: /Complete Automatic Sign-In/i });
+    const cancelBtn = screen.getByRole('button', { name: t.accounts.cancel });
+    const manualInput = screen.getByPlaceholderText(t.accounts.oauthManualPlaceholder);
+    const submitBtn = screen.getByRole('button', { name: t.accounts.oauthManualSubmit });
+
+    await user.click(loopbackBtn);
+    expect(loopbackBtn).toBeDisabled();
+    expect(cancelBtn).toBeEnabled();
+
+    await user.type(manualInput, 'manual-fallback-code');
+    expect(submitBtn).toBeEnabled();
+
+    await user.click(submitBtn);
+    expect(onCompleteAddAccount).toHaveBeenCalledWith('manual-fallback-code');
+
+    // Late rejection of superseded loopback promise must be ignored
+    rejectLoopback(new Error('Loopback aborted by manual code'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('accounts-error-box')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('oauth-pending-box')).toBeInTheDocument();
+
+    resolveManual(makeAccounts()[1]);
+    await waitFor(() => {
+      expect(screen.queryByTestId('oauth-pending-box')).not.toBeInTheDocument();
+    });
+
+    // 2. Cancel supersedes in-flight loopback and clears any prior error
+    let rejectLoopback2!: (err: Error) => void;
+    onCompleteAddAccount.mockImplementationOnce(
+      () =>
+        new Promise<ColabAccountSummary>((_, reject) => {
+          rejectLoopback2 = reject;
+        })
+    );
+
+    await user.click(screen.getByRole('button', { name: /add account/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Automatic Sign-In/i }));
+    const cancelBtn2 = screen.getByRole('button', { name: t.accounts.cancel });
+    expect(cancelBtn2).toBeEnabled();
+    await user.click(cancelBtn2);
+
+    expect(screen.queryByTestId('oauth-pending-box')).not.toBeInTheDocument();
+    rejectLoopback2(new Error('Loopback listener timed out'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('accounts-error-box')).not.toBeInTheDocument();
+    });
+
+    openSpy.mockRestore();
+  });
+
+  it('clears stale driveActionError when driveState transitions to mounted or disabled', async () => {
+    const user = userEvent.setup();
+    const onConnectDrive = vi
+      .fn()
+      .mockRejectedValue(new Error('No active Colab VM is running.'));
+
+    const { rerender } = render(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: true })}
+        driveState={{
+          drive_status: 'error',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /Retry Drive/i }));
+    expect(await screen.findByTestId('drive-error-box')).toHaveTextContent(
+      'No active Colab VM is running.'
+    );
+
+    rerender(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: true })}
+        driveState={{
+          drive_status: 'mounted',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+      />
+    );
+
+    expect(screen.queryByTestId('drive-error-box')).not.toBeInTheDocument();
+
+    // Also verify disabled clears driveActionError
+    rerender(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: true })}
+        driveState={{
+          drive_status: 'auth_required',
+          drive_auth_url: 'https://accounts.google.com/o/oauth2/auth?mock=1',
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: /Connect Drive/i }));
+    expect(await screen.findByTestId('drive-error-box')).toHaveTextContent(
+      'No active Colab VM is running.'
+    );
+
+    rerender(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: false })}
+        driveState={{
+          drive_status: 'disabled',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+      />
+    );
+
+    expect(screen.queryByTestId('drive-error-box')).not.toBeInTheDocument();
+  });
+
+  it('uses activeAccountId over stale acc.is_active when highlighting active account row', () => {
+    const mismatched = makeAccounts().map((a) => ({ ...a, is_active: true }));
+    render(
+      <SettingsPage
+        config={makeConfig()}
+        accounts={mismatched}
+        activeAccountId="acc-2"
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(screen.getByTestId('account-row-acc-1')).not.toHaveClass('active');
+    expect(screen.getByTestId('account-row-acc-2')).toHaveClass('active');
+  });
+
+  it('clears driveActionError when starting disabled, failing connectDrive, toggling use_drive_cache off, and saving', async () => {
+    const user = userEvent.setup();
+    const onConnectDrive = vi
+      .fn()
+      .mockRejectedValue(new Error('No active Colab VM is running.'));
+    const onSaveConfig = vi.fn().mockResolvedValue(undefined);
+
+    const { container } = render(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: false })}
+        driveState={{
+          drive_status: 'disabled',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        t={t}
+        onSaveConfig={onSaveConfig}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onConnectDrive={onConnectDrive}
+      />
+    );
+
+    const driveCard = Array.from(container.querySelectorAll('div.card')).find((c) =>
+      c.textContent?.includes('Google Drive')
+    )!;
+    const driveSwitch = driveCard.querySelector('button.switch')!;
+
+    // Toggle Drive cache ON, attempt Connect Drive -> shows drive-error-box
+    await user.click(driveSwitch);
+    await user.click(screen.getByRole('button', { name: /Connect Drive/i }));
+
+    expect(await screen.findByTestId('drive-error-box')).toHaveTextContent(
+      'No active Colab VM is running.'
+    );
+
+    // Toggle Drive cache OFF and click Save -> clears drive-error-box even though drive_status stayed 'disabled'
+    await user.click(driveSwitch);
+    const saveButton = container.querySelector('button.btn-primary')!;
+    await user.click(saveButton);
+
+    await waitFor(() => {
+      expect(onSaveConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ use_drive_cache: false })
+      );
+      expect(screen.queryByTestId('drive-error-box')).not.toBeInTheDocument();
+    });
+  });
+
+  it('invokes onCancelAddAccount when cancelling OAuth flow', async () => {
+    const user = userEvent.setup();
+    const pendingInfo: OAuthPendingInfo = {
+      auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=cancel',
+      state: 'cancel',
+      redirect_uri: 'http://127.0.0.1:43210/callback',
+    };
+    const onCancelAddAccount = vi.fn();
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    render(
+      <SettingsPage
+        config={makeConfig()}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onStartAddAccount={vi.fn().mockResolvedValue(pendingInfo)}
+        onCompleteAddAccount={vi.fn(() => new Promise<ColabAccountSummary>(() => {}))}
+        onCancelAddAccount={onCancelAddAccount}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /add account/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Automatic Sign-In/i }));
+    await user.click(screen.getByRole('button', { name: t.accounts.cancel }));
+
+    expect(onCancelAddAccount).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
+  });
+
+  it('shows no-VM hint for configured Drive and triggers Setup Check callback', async () => {
+    const user = userEvent.setup();
+    const onOpenOnboarding = vi.fn();
+    render(
+      <SettingsPage
+        config={makeConfig({ use_drive_cache: true })}
+        driveState={{
+          drive_status: 'configured',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        }}
+        activeVms={0}
+        t={t}
+        onSaveConfig={vi.fn().mockResolvedValue(undefined)}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+        onOpenOnboarding={onOpenOnboarding}
+      />
+    );
+
+    expect(screen.getByTestId('drive-status-badge')).toHaveTextContent('Configured');
+    expect(screen.getByTestId('drive-no-vm-hint')).toHaveTextContent('No active Colab VM is running');
+    await user.click(screen.getByTestId('settings-setup-check-btn'));
+    expect(onOpenOnboarding).toHaveBeenCalledTimes(1);
+  });
+
+  it('displays visible dual router URLs with copy buttons, updates live on port change, and supports key generate/toggle/copy/clear', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const onSaveConfig = vi.fn().mockResolvedValue(undefined);
+
+    const { container } = render(
+      <SettingsPage
+        config={makeConfig({ api_port: 8765, api_key: null })}
+        openaiBaseUrl="http://127.0.0.1:8765/openai/v1"
+        anthropicBaseUrl="http://127.0.0.1:8765/anthropic"
+        t={t}
+        onSaveConfig={onSaveConfig}
+        onAddCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onRemoveCustomModel={vi.fn().mockResolvedValue(undefined)}
+        onResetAllTours={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    // Local API card heading matches E2E regex and Save remains first btn-primary
+    const primaryButtons = container.querySelectorAll('button.btn-primary');
+    expect(primaryButtons[0]).toHaveTextContent('Save');
+    const apiHeading = Array.from(container.querySelectorAll('h3')).find((h) =>
+      /Local (OpenAI )?API|API Router|Dual .*API|Yerel .*API/i.test(h.textContent ?? '')
+    );
+    expect(apiHeading).toBeDefined();
+
+    // Visible <code> elements for both router URLs
+    const openaiRow = screen.getByTestId('settings-openai-url-row');
+    const anthropicRow = screen.getByTestId('settings-anthropic-url-row');
+    expect(openaiRow.querySelector('code')?.textContent).toBe('http://127.0.0.1:8765/openai/v1');
+    expect(anthropicRow.querySelector('code')?.textContent).toBe('http://127.0.0.1:8765/anthropic');
+
+    await user.click(screen.getByTestId('settings-copy-openai-url'));
+    expect(writeText).toHaveBeenCalledWith('http://127.0.0.1:8765/openai/v1');
+    await user.click(screen.getByTestId('settings-copy-anthropic-url'));
+    expect(writeText).toHaveBeenCalledWith('http://127.0.0.1:8765/anthropic');
+
+    // Editing api_port updates visible router URLs live
+    const apiCard = openaiRow.closest('div.card')!;
+    const portInput = apiCard.querySelector('input[type="number"]') as HTMLInputElement;
+    await user.clear(portInput);
+    await user.type(portInput, '9432');
+    expect(openaiRow.querySelector('code')?.textContent).toBe('http://127.0.0.1:9432/openai/v1');
+    expect(anthropicRow.querySelector('code')?.textContent).toBe('http://127.0.0.1:9432/anthropic');
+
+    // Generate, toggle visibility, copy, and clear API key
+    const keyInput = screen.getByTestId('settings-api-key-input') as HTMLInputElement;
+    expect(keyInput.type).toBe('text');
+    await user.click(screen.getByRole('button', { name: t.settings.generateKey }));
+    expect(keyInput.value).toMatch(/^sk-colab-[0-9a-f]{48}$/);
+
+    await user.click(screen.getByTestId('settings-toggle-api-key'));
+    expect(keyInput.type).toBe('password');
+    await user.click(screen.getByTestId('settings-toggle-api-key'));
+    expect(keyInput.type).toBe('text');
+
+    const generated = keyInput.value;
+    await user.click(screen.getByTestId('settings-copy-api-key'));
+    expect(writeText).toHaveBeenCalledWith(generated);
+
+    // Clear key and verify Save persists api_key: null and new port 9432
+    await user.click(screen.getByTestId('settings-clear-api-key'));
+    expect(keyInput.value).toBe('');
+
+    await user.click(primaryButtons[0]);
+    await waitFor(() => {
+      expect(onSaveConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          api_port: 9432,
+          api_key: null,
+        })
+      );
+    });
+  });
+});

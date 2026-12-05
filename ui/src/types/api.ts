@@ -1,0 +1,390 @@
+export type ServiceId = 'qwen_vl' | 'flux' | 'tts_tr';
+
+export type GpuType = 'T4' | 'L4' | 'A100' | 'H100' | 'G4';
+
+export type ServiceStatus = 'sleeping' | 'starting' | 'running' | 'stopping' | 'error';
+
+export type DriveStatus =
+  | 'disabled'
+  | 'configured'
+  | 'mounting'
+  | 'auth_required'
+  | 'mounted'
+  | 'error';
+
+export interface DriveConnectionState {
+  drive_status: DriveStatus;
+  drive_auth_url: string | null;
+  drive_error: string | null;
+  drive_cache_path: string;
+  drive_account_email?: string | null;
+  drive_used_gb?: number | null;
+  drive_total_gb?: number | null;
+  drive_cache_used_gb?: number | null;
+  drive_persistent_configured?: boolean;
+}
+
+export type BootStage =
+  | 'idle'
+  | 'provisioning_vm'
+  | 'mounting_drive'
+  | 'uploading_worker'
+  | 'installing_deps'
+  | 'downloading_model'
+  | 'loading_model'
+  | 'opening_tunnel'
+  | 'health_check'
+  | 'ready'
+  | 'error';
+
+export interface ServiceBootProgress {
+  stage: BootStage;
+  stage_index: number;
+  stage_total: number;
+  percent: number | null;
+  detail: string | null;
+  last_log_line: string | null;
+  updated_at: string | null;
+}
+
+export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
+
+export type LanguageCode = 'tr' | 'en';
+
+export type DiagnosticFormat = 'log' | 'json' | 'markdown';
+
+export type TourSectionId = 'dashboard' | 'chat' | 'flux' | 'tts' | 'mcp' | 'logs' | 'settings';
+
+export interface ServiceConfig {
+  selected_model_id: string;
+  gpu: GpuType;
+  high_mem: boolean;
+  idle_timeout_minutes: number;
+  local_port: number;
+  retry_gpus?: GpuType[];
+}
+
+export interface ModelEntry {
+  id: string;
+  service: ServiceId;
+  name: string;
+  hf_repo: string;
+  recommended_gpu: GpuType;
+  vram_gb: number;
+  description_en: string;
+  description_tr: string;
+  supports_vision: boolean;
+  supports_voice_clone: boolean;
+  supports_image_reference?: boolean;
+  max_reference_images?: number;
+  default_voice: string | null;
+  default_lora?: string | null;
+  requires_hf_token: boolean;
+  custom_allowed: boolean;
+  is_custom: boolean;
+  is_default?: boolean;
+}
+
+export type ModelCatalogEntry = ModelEntry;
+
+export interface AppConfig {
+  api_port: number;
+  api_key: string | null;
+  auto_wake: boolean;
+  close_to_tray: boolean;
+  notifications_enabled?: boolean;
+  notification_sound?: boolean;
+  provision_retry_rounds?: number;
+  provision_retry_cooldown_secs?: number;
+  hf_token: string | null;
+  use_drive_cache: boolean;
+  drive_cache_path: string;
+  daily_cu_limit: number | null;
+  session_cu_limit: number | null;
+  language: LanguageCode;
+  tutorial_completed: boolean;
+  onboarding_dismissed?: boolean;
+  tutorial_sha?: string | null;
+  completed_tour_sections?: string[];
+  mcp_enabled?: boolean;
+  mcp_port?: number;
+  mcp_require_approval?: boolean;
+  services: Record<ServiceId, ServiceConfig>;
+  custom_models: ModelEntry[];
+}
+
+export interface VmResources {
+  gpu_name?: string | null;
+  gpu_model?: string | null;
+  vram_used_mb?: number | null;
+  vram_total_mb?: number | null;
+  vram_used_gb?: number | null;
+  vram_total_gb?: number | null;
+  ram_used_mb?: number | null;
+  ram_total_mb?: number | null;
+  ram_used_gb?: number | null;
+  ram_total_gb?: number | null;
+  disk_used_gb?: number | null;
+  disk_total_gb?: number | null;
+  cpu_cores?: number | null;
+}
+
+export interface ServiceRuntimeState {
+  service: ServiceId;
+  status: ServiceStatus;
+  session_name: string;
+  active_model_id: string | null;
+  local_port: number;
+  started_at: string | null;
+  last_activity_at: string | null;
+  error_message: string | null;
+  tunnel_connected: boolean;
+  progress?: ServiceBootProgress;
+  resources?: VmResources | null;
+  system_resources?: VmResources | null;
+  vm_resources?: VmResources | null;
+}
+
+export interface UsageSnapshot {
+  balance_cu: number | null;
+  usage_rate_per_hour: number | null;
+  active_assignments: number;
+  session_cu_spent: number;
+  daily_cu_spent: number;
+  daily_date: string;
+  last_updated_at: string | null;
+  guardrail_triggered: boolean;
+  guardrail_reason: string | null;
+  raw_output: string | null;
+  last_refreshed_at?: string | null;
+  account_id?: string | null;
+}
+
+export interface ColabAccountSummary {
+  id: string;
+  email: string;
+  label: string;
+  added_at: string;
+  is_active: boolean;
+  usage: UsageSnapshot | null;
+}
+
+export interface OAuthPendingInfo {
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface ColabSetupStatus {
+  cli_found: boolean;
+  cli_path: string | null;
+  cli_version: string | null;
+  authenticated: boolean;
+  error: string | null;
+  accounts_count?: number;
+  use_drive_cache?: boolean;
+  drive_status?: DriveStatus;
+  drive_cache_path?: string;
+  onboarding_dismissed?: boolean;
+}
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  service: ServiceId | null;
+  level: LogLevel;
+  message: string;
+}
+
+export interface DiagnosticExport {
+  filename: string;
+  content: string;
+  redacted_count: number;
+}
+
+export interface SavedDiagnosticFile {
+  path: string;
+  filename: string;
+  redacted_count: number;
+}
+
+// ---------- Multi-Chat Persistence DTOs ----------
+export interface ChatMessageRecord {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  reasoning?: string | null;
+  images: string[];
+  timestamp: string;
+  error: string | null;
+}
+
+export interface ChatThread {
+  id: string;
+  title: string;
+  model_id: string | null;
+  system_prompt: string;
+  temperature?: number | null;
+  max_tokens?: number | null;
+  created_at: string;
+  updated_at: string;
+  messages: ChatMessageRecord[];
+}
+
+// ---------- MCP Audit & Approval DTOs ----------
+export type McpCallStatus =
+  | 'pending_approval'
+  | 'running'
+  | 'completed'
+  | 'rejected'
+  | 'error';
+
+export interface McpCallRecord {
+  id: string;
+  timestamp: string;
+  client_name: string | null;
+  tool_name: string;
+  target_service: ServiceId | null;
+  model_id: string | null;
+  gpu: string | null;
+  status: McpCallStatus;
+  arguments_preview: string;
+  result_preview: string | null;
+  error: string | null;
+  duration_ms: number | null;
+  replay_recipe: unknown | null;
+}
+
+export interface McpConnectionInfo {
+  enabled: boolean;
+  require_approval: boolean;
+  port?: number;
+  http_url: string;
+  stdio_command: string;
+  stdio_args: string[];
+  config_snippet_json: string;
+  tools_count?: number;
+}
+
+export interface ImageHistoryEntry {
+  id: string;
+  prompt: string;
+  negative_prompt?: string | null;
+  model_id: string;
+  size: string;
+  steps: number;
+  seed?: number | null;
+  lora_repo?: string | null;
+  created_at: string;
+  data_url: string;
+}
+
+export interface SaveImageRequest {
+  prompt: string;
+  negative_prompt?: string | null;
+  model_id: string;
+  size: string;
+  steps: number;
+  seed?: number | null;
+  lora_repo?: string | null;
+  data_url: string;
+}
+
+export interface DashboardState {
+  config: AppConfig;
+  services: Record<ServiceId, ServiceRuntimeState>;
+  usage: UsageSnapshot;
+  catalog: ModelEntry[];
+  api_base_url: string;
+  openai_base_url?: string;
+  anthropic_base_url?: string;
+  drive_status: DriveStatus;
+  drive_auth_url: string | null;
+  drive_error: string | null;
+  drive_cache_path: string;
+  accounts: ColabAccountSummary[];
+  active_account_id: string | null;
+}
+
+// ---------- Machines & CU history ----------
+export type MachineOrigin = 'dashboard' | 'cli' | 'external';
+
+export interface GpuLoad {
+  name: string | null;
+  util_pct: number | null;
+  mem_used_mb: number | null;
+  mem_total_mb: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+}
+
+export interface MachineLoad {
+  gpus: GpuLoad[];
+  cpu_pct: number | null;
+  cpu_cores: number | null;
+  load_avg_1m: number | null;
+  ram_used_gb: number | null;
+  ram_total_gb: number | null;
+  disk_used_gb: number | null;
+  disk_total_gb: number | null;
+  uptime_secs: number | null;
+  sampled_at: string | null;
+  error: string | null;
+}
+
+export interface MachineInfo {
+  id: string;
+  name: string | null;
+  endpoint: string | null;
+  hardware: string | null;
+  shape: string | null;
+  variant: string | null;
+  origin: MachineOrigin;
+  service: ServiceId | null;
+  first_seen_at: string;
+  can_stop: boolean;
+  load: MachineLoad | null;
+}
+
+export interface MachinesSnapshot {
+  machines: MachineInfo[];
+  fetched_at: string | null;
+  error: string | null;
+  usage: UsageSnapshot;
+  account_id: string | null;
+}
+
+export type UsageHistoryRange = '24h' | '7d' | '30d';
+
+export interface UsageSample {
+  ts: string;
+  balance_cu: number | null;
+  rate_per_hour: number | null;
+  active_assignments: number;
+}
+
+export interface SpendBucket {
+  start: string;
+  end: string;
+  spent_cu: number;
+  topup_cu: number;
+  peak_rate_per_hour: number | null;
+  max_assignments: number;
+}
+
+export interface UsageHistoryReport {
+  account_key: string;
+  range: UsageHistoryRange;
+  from: string;
+  to: string;
+  samples: UsageSample[];
+  buckets: SpendBucket[];
+  total_spent_cu: number;
+  total_topup_cu: number;
+  current_balance_cu: number | null;
+  current_rate_per_hour: number | null;
+  peak_rate_per_hour: number | null;
+  avg_spent_per_hour: number | null;
+  hours_until_empty: number | null;
+  tracking_since: string | null;
+}

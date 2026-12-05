@@ -1,0 +1,1358 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AppConfig,
+  ColabAccountSummary,
+  ColabSetupStatus,
+  DashboardState,
+  DriveConnectionState,
+  OAuthPendingInfo,
+  UsageSnapshot,
+} from './types/api';
+
+type ListenHandler = (event: { payload: unknown }) => void;
+
+const { invokeMock, listeners } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  listeners: new Map<string, ListenHandler>(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (eventName: string, handler: ListenHandler) => {
+    listeners.set(eventName, handler);
+    return () => {
+      listeners.delete(eventName);
+    };
+  }),
+}));
+
+import { App } from './App';
+import { TUTORIAL_SHA } from './tour/tutorialSha';
+
+function buildDashboard(overrides: Partial<DashboardState> = {}): DashboardState {
+  const usageA: UsageSnapshot = {
+    balance_cu: 98.4,
+    usage_rate_per_hour: 0.0,
+    active_assignments: 0,
+    session_cu_spent: 0.0,
+    daily_cu_spent: 1.6,
+    daily_date: '2026-11-28',
+    last_updated_at: '2026-11-28T12:00:00Z',
+    last_refreshed_at: '2026-11-28T12:00:00Z',
+    account_id: 'acc-a',
+    guardrail_triggered: false,
+    guardrail_reason: null,
+    raw_output: null,
+  };
+
+  const usageB: UsageSnapshot = {
+    ...usageA,
+    balance_cu: 55.0,
+    daily_cu_spent: 0.4,
+    account_id: 'acc-b',
+  };
+
+  const accounts: ColabAccountSummary[] = [
+    {
+      id: 'acc-a',
+      email: 'acca@example.com',
+      label: 'Primary',
+      added_at: '2026-11-28T10:00:00Z',
+      is_active: true,
+      usage: usageA,
+    },
+    {
+      id: 'acc-b',
+      email: 'accb@example.com',
+      label: 'Secondary',
+      added_at: '2026-11-28T11:00:00Z',
+      is_active: false,
+      usage: usageB,
+    },
+  ];
+
+  return {
+    config: {
+      api_port: 8765,
+      api_key: null,
+      auto_wake: true,
+      close_to_tray: true,
+      hf_token: null,
+      use_drive_cache: true,
+      drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+      daily_cu_limit: 50,
+      session_cu_limit: 20,
+      language: 'en',
+      tutorial_completed: true,
+      tutorial_sha: TUTORIAL_SHA,
+      completed_tour_sections: ['dashboard', 'chat', 'flux', 'tts', 'mcp', 'logs', 'settings'],
+      mcp_enabled: true,
+      mcp_port: 8766,
+      mcp_require_approval: false,
+      services: {
+        qwen_vl: {
+          selected_model_id: 'qwen25-vl-7b-abliterated',
+          gpu: 'T4',
+          high_mem: false,
+          idle_timeout_minutes: 15,
+          local_port: 18001,
+        },
+        flux: {
+          selected_model_id: 'flux-1-dev-bnb-4bit',
+          gpu: 'L4',
+          high_mem: false,
+          idle_timeout_minutes: 10,
+          local_port: 18002,
+        },
+        tts_tr: {
+          selected_model_id: 'coqui-xtts-v2-tr',
+          gpu: 'T4',
+          high_mem: false,
+          idle_timeout_minutes: 15,
+          local_port: 18003,
+        },
+      },
+      custom_models: [],
+    },
+    services: {
+      qwen_vl: {
+        service: 'qwen_vl',
+        status: 'sleeping',
+        session_name: 'colabdash-qwen_vl',
+        active_model_id: null,
+        local_port: 18001,
+        started_at: null,
+        last_activity_at: null,
+        error_message: null,
+        tunnel_connected: false,
+      },
+      flux: {
+        service: 'flux',
+        status: 'sleeping',
+        session_name: 'colabdash-flux',
+        active_model_id: null,
+        local_port: 18002,
+        started_at: null,
+        last_activity_at: null,
+        error_message: null,
+        tunnel_connected: false,
+      },
+      tts_tr: {
+        service: 'tts_tr',
+        status: 'sleeping',
+        session_name: 'colabdash-tts_tr',
+        active_model_id: null,
+        local_port: 18003,
+        started_at: null,
+        last_activity_at: null,
+        error_message: null,
+        tunnel_connected: false,
+      },
+    },
+    usage: usageA,
+    catalog: [],
+    api_base_url: 'http://127.0.0.1:8765/v1',
+    drive_status: 'disabled',
+    drive_auth_url: null,
+    drive_error: null,
+    drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+    accounts,
+    active_account_id: 'acc-a',
+    ...overrides,
+  };
+}
+
+describe('App Tauri IPC & Live Events Integration', () => {
+  let currentDashboard: DashboardState;
+  let currentSetupStatus: ColabSetupStatus | null;
+
+  beforeEach(() => {
+    listeners.clear();
+    window.__TAURI_INTERNALS__ = {};
+    currentDashboard = buildDashboard();
+    currentSetupStatus = null;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'get_dashboard_state':
+          return structuredClone(currentDashboard);
+        case 'check_colab_setup':
+          return currentSetupStatus ? structuredClone(currentSetupStatus) : null;
+        case 'save_config': {
+          const nextCfg = args?.config as AppConfig;
+          currentDashboard.config = structuredClone(nextCfg);
+          currentDashboard.drive_cache_path = nextCfg.drive_cache_path;
+          currentDashboard.drive_status = nextCfg.use_drive_cache ? 'configured' : 'disabled';
+          return structuredClone(nextCfg);
+        }
+        case 'dismiss_onboarding': {
+          const dismissed = typeof args?.dismissed === 'boolean' ? args.dismissed : true;
+          currentDashboard.config.onboarding_dismissed = dismissed;
+          return structuredClone(currentDashboard.config);
+        }
+        case 'start_service': {
+          const sid = String(args?.service ?? 'qwen_vl') as keyof DashboardState['services'];
+          currentDashboard.services[sid] = {
+            ...currentDashboard.services[sid],
+            status: 'running',
+            tunnel_connected: true,
+          };
+          return structuredClone(currentDashboard);
+        }
+        case 'stop_service': {
+          const sid = String(args?.service ?? 'qwen_vl') as keyof DashboardState['services'];
+          currentDashboard.services[sid] = {
+            ...currentDashboard.services[sid],
+            status: 'sleeping',
+            tunnel_connected: false,
+            resources: null,
+          };
+          return structuredClone(currentDashboard);
+        }
+        case 'stop_services': {
+          const list = Array.isArray(args?.services)
+            ? (args.services as Array<keyof DashboardState['services']>)
+            : [];
+          for (const sid of list) {
+            if (!currentDashboard.services[sid]) continue;
+            currentDashboard.services[sid] = {
+              ...currentDashboard.services[sid],
+              status: 'sleeping',
+              tunnel_connected: false,
+              resources: null,
+            };
+          }
+          return structuredClone(currentDashboard);
+        }
+        case 'kill_all_vms': {
+          for (const sid of ['qwen_vl', 'flux', 'tts_tr'] as const) {
+            currentDashboard.services[sid] = {
+              ...currentDashboard.services[sid],
+              status: 'sleeping',
+              tunnel_connected: false,
+              resources: null,
+            };
+          }
+          return structuredClone(currentDashboard);
+        }
+        case 'sync_tutorial_sha':
+          return structuredClone(currentDashboard.config);
+        case 'get_logs':
+          return [];
+        case 'get_mcp_activity':
+          return [];
+        case 'refresh_usage': {
+          const next: UsageSnapshot = {
+            ...currentDashboard.usage,
+            balance_cu: 111.5,
+            last_refreshed_at: '2026-11-28T12:10:00Z',
+          };
+          currentDashboard.usage = next;
+          return structuredClone(next);
+        }
+        case 'confirm_drive_auth': {
+          const drive: DriveConnectionState = {
+            drive_status: 'mounted',
+            drive_auth_url: null,
+            drive_error: null,
+            drive_cache_path: currentDashboard.drive_cache_path,
+          };
+          currentDashboard.drive_status = 'mounted';
+          currentDashboard.drive_auth_url = null;
+          return drive;
+        }
+        case 'switch_account': {
+          const targetId = String(args?.accountId ?? '');
+          currentDashboard.active_account_id = targetId;
+          currentDashboard.accounts = currentDashboard.accounts.map((a) => ({
+            ...a,
+            is_active: a.id === targetId,
+          }));
+          const active = currentDashboard.accounts.find((a) => a.id === targetId);
+          if (active?.usage) currentDashboard.usage = structuredClone(active.usage);
+          return null;
+        }
+        case 'start_add_account': {
+          const pending: OAuthPendingInfo = {
+            auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=abc',
+            state: 'abc',
+            redirect_uri: 'http://127.0.0.1:44444/callback',
+          };
+          return pending;
+        }
+        case 'complete_add_account': {
+          const added: ColabAccountSummary = {
+            id: 'acc-c',
+            email: 'accc@example.com',
+            label: 'New Account',
+            added_at: '2026-11-28T12:15:00Z',
+            is_active: false,
+            usage: {
+              ...currentDashboard.usage,
+              balance_cu: 77.7,
+              account_id: 'acc-c',
+            },
+          };
+          currentDashboard.accounts.push(added);
+          return structuredClone(added);
+        }
+        case 'remove_account': {
+          const targetId = String(args?.accountId ?? '');
+          currentDashboard.accounts = currentDashboard.accounts.filter((a) => a.id !== targetId);
+          return null;
+        }
+        default:
+          return null;
+      }
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete window.__TAURI_INTERNALS__;
+  });
+
+  it('updates CU balance & guardrail automatically on usage-updated event and handles manual refresh', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+    expect(listeners.has('usage-updated')).toBe(true);
+    expect(listeners.has('drive-state-changed')).toBe(true);
+    expect(listeners.has('accounts-updated')).toBe(true);
+
+    act(() => {
+      listeners.get('usage-updated')?.({
+        payload: {
+          ...currentDashboard.usage,
+          balance_cu: 142.3,
+          usage_rate_per_hour: 3.57,
+          daily_cu_spent: 9.1,
+          session_cu_spent: 3.4,
+          guardrail_triggered: true,
+          guardrail_reason: 'Session CU guardrail triggered',
+          last_refreshed_at: '2026-11-28T12:08:00Z',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('142.3')).toBeInTheDocument();
+      expect(screen.getByText('3.57 CU/hr')).toBeInTheDocument();
+      expect(screen.getByTestId('topbar-guardrail-warn')).toHaveTextContent(
+        'Session CU guardrail triggered'
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Refresh CU usage' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('refresh_usage');
+      expect(screen.getByText('111.5')).toBeInTheDocument();
+    });
+  });
+
+  it('reacts to drive-state-changed and completes confirm_drive_auth in Settings', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId('service-drive-indicator')).toHaveLength(3);
+    });
+    expect(screen.getAllByTestId('service-drive-indicator')[0]).toHaveTextContent('Drive: Disabled');
+
+    act(() => {
+      listeners.get('drive-state-changed')?.({
+        payload: {
+          drive_status: 'auth_required',
+          drive_auth_url: 'https://accounts.google.com/o/oauth2/auth?drive=1',
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId('service-drive-indicator')[0]).toHaveTextContent(
+        'Drive: Auth Req'
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.getByTestId('drive-auth-box')).toHaveTextContent(
+      'https://accounts.google.com/o/oauth2/auth?drive=1'
+    );
+
+    await user.click(
+      within(screen.getByTestId('drive-auth-box')).getByRole('button', {
+        name: /Confirm Drive Authorized/i,
+      })
+    );
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('confirm_drive_auth');
+      expect(screen.getByTestId('drive-status-badge')).toHaveTextContent('Mounted');
+    });
+  });
+
+  it('switches accounts via TopBar and adds/removes accounts via Settings with exact camelCase args', async () => {
+    const user = userEvent.setup();
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+
+    // Switch account in TopBar
+    await user.click(screen.getByTestId('topbar-account-switcher'));
+    await user.click(screen.getByText('accb@example.com'));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('switch_account', { accountId: 'acc-b' });
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('accb@example.com');
+      expect(screen.getByText('55.0')).toBeInTheDocument();
+    });
+
+    // Add account in Settings via manual code paste
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(screen.getByRole('button', { name: /add account/i }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('start_add_account');
+      expect(screen.getByTestId('oauth-pending-box')).toBeInTheDocument();
+    });
+
+    const input = screen.getByPlaceholderText(/http:\/\/127\.0\.0\.1:/i);
+    await user.type(input, 'manual-code-xyz');
+    await user.click(screen.getByRole('button', { name: 'Submit Code' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('complete_add_account', {
+        codeOrRedirect: 'manual-code-xyz',
+      });
+      expect(screen.getByText('accc@example.com')).toBeInTheDocument();
+    });
+
+    // Remove newly added account
+    const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
+    await user.click(removeButtons[removeButtons.length - 1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('remove_account', { accountId: 'acc-c' });
+    });
+
+    // Receive live accounts-updated event
+    act(() => {
+      listeners.get('accounts-updated')?.({
+        payload: [
+          {
+            id: 'acc-a',
+            email: 'acca@example.com',
+            label: 'Primary',
+            added_at: '2026-11-28T10:00:00Z',
+            is_active: true,
+            usage: { ...currentDashboard.usage, balance_cu: 199.9, account_id: 'acc-a' },
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+      expect(screen.getByText('199.9')).toBeInTheDocument();
+    });
+
+    openSpy.mockRestore();
+  });
+
+  it('defensively handles partial E2E DashboardState payloads lacking drive_* and accounts fields', async () => {
+    const partial = buildDashboard() as unknown as Record<string, unknown>;
+    delete partial.drive_status;
+    delete partial.drive_auth_url;
+    delete partial.drive_error;
+    delete partial.drive_cache_path;
+    delete partial.accounts;
+    delete partial.active_account_id;
+    currentDashboard = partial as unknown as DashboardState;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('No account');
+    });
+  });
+
+  it('ignores non-active usage-updated on TopBar, prevents stale accounts-updated CU regression, and clears CU on null/empty accounts', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+      expect(screen.getByText('98.4')).toBeInTheDocument();
+    });
+
+    // 1. Emit usage-updated for NON-active account (acc-b) -> TopBar must stay 98.4
+    act(() => {
+      listeners.get('usage-updated')?.({
+        payload: {
+          ...currentDashboard.usage,
+          balance_cu: 45.5,
+          daily_cu_spent: 0.5,
+          account_id: 'acc-b',
+          last_refreshed_at: '2026-11-28T12:15:00Z',
+        },
+      });
+    });
+
+    expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    expect(screen.getByText('98.4')).toBeInTheDocument();
+    expect(screen.queryByText('45.5')).not.toBeInTheDocument();
+
+    // 2. Emit fresh usage-updated for active acc-a, then older accounts-updated -> TopBar must NOT regress
+    act(() => {
+      listeners.get('usage-updated')?.({
+        payload: {
+          ...currentDashboard.usage,
+          balance_cu: 99.0,
+          account_id: 'acc-a',
+          last_refreshed_at: '2026-11-28T12:20:00Z',
+        },
+      });
+    });
+    expect(screen.getByText('99.0')).toBeInTheDocument();
+
+    act(() => {
+      listeners.get('accounts-updated')?.({
+        payload: [
+          {
+            id: 'acc-a',
+            email: 'acca@example.com',
+            label: 'Primary',
+            added_at: '2026-11-28T10:00:00Z',
+            is_active: true,
+            usage: {
+              ...currentDashboard.usage,
+              balance_cu: 120.0,
+              account_id: 'acc-a',
+              last_refreshed_at: '2026-11-28T12:00:00Z',
+              last_updated_at: '2026-11-28T12:00:00Z',
+            },
+          },
+          {
+            id: 'acc-b',
+            email: 'accb@example.com',
+            label: 'Secondary',
+            added_at: '2026-11-28T11:00:00Z',
+            is_active: false,
+            usage: {
+              ...currentDashboard.usage,
+              balance_cu: 45.5,
+              account_id: 'acc-b',
+              last_refreshed_at: '2026-11-28T12:15:00Z',
+            },
+          },
+        ],
+      });
+    });
+
+    expect(screen.getByText('99.0')).toBeInTheDocument();
+    expect(screen.queryByText('120.0')).not.toBeInTheDocument();
+
+    // Check Settings still reflects updated acc-b usage (45.5) while acc-a keeps 99.0
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.getByTestId('account-row-acc-a')).toHaveTextContent('99.0 CU');
+    expect(screen.getByTestId('account-row-acc-b')).toHaveTextContent('45.5 CU');
+
+    // 3. Switch to account with usage: null -> clears prior CU (99.0)
+    act(() => {
+      listeners.get('accounts-updated')?.({
+        payload: [
+          {
+            id: 'acc-c',
+            email: 'accc@example.com',
+            label: 'Fresh',
+            added_at: '2026-11-28T12:25:00Z',
+            is_active: true,
+            usage: null,
+          },
+        ],
+      });
+    });
+
+    expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('accc@example.com');
+    expect(screen.queryByText('99.0')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-tour="topbar-cu"]')).toHaveTextContent('—');
+
+    // 4. Remove last account (accounts: []) -> clears prior account & shows No account
+    act(() => {
+      listeners.get('accounts-updated')?.({
+        payload: [],
+      });
+    });
+
+    expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('No account');
+    expect(document.querySelector('[data-tour="topbar-cu"]')).toHaveTextContent('—');
+  });
+
+  it('clears Settings driveActionError when drive-state-changed transitions to mounted or disabled', async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case 'get_dashboard_state':
+          return structuredClone(currentDashboard);
+        case 'sync_tutorial_sha':
+          return structuredClone(currentDashboard.config);
+        case 'get_logs':
+        case 'get_mcp_activity':
+          return [];
+        case 'connect_drive':
+          throw new Error('No active Colab VM is running.');
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(screen.getByRole('button', { name: /Connect Drive/i }));
+
+    expect(await screen.findByTestId('drive-error-box')).toHaveTextContent(
+      'No active Colab VM is running.'
+    );
+
+    act(() => {
+      listeners.get('drive-state-changed')?.({
+        payload: {
+          drive_status: 'mounted',
+          drive_auth_url: null,
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('drive-error-box')).not.toBeInTheDocument();
+      expect(screen.getByTestId('drive-status-badge')).toHaveTextContent('Mounted');
+    });
+  });
+
+  it('preserves unsaved Settings edits across >5s Tauri polling and >1.3s preview polling', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+
+    let pollCount = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case 'get_dashboard_state':
+          pollCount += 1;
+          return structuredClone(currentDashboard);
+        case 'sync_tutorial_sha':
+          return structuredClone(currentDashboard.config);
+        case 'get_logs':
+        case 'get_mcp_activity':
+          return [];
+        default:
+          return null;
+      }
+    });
+
+    const { container, unmount } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+
+    const driveCard = Array.from(container.querySelectorAll('div.card')).find((c) =>
+      c.textContent?.includes('Google Drive')
+    )!;
+    const driveSwitch = driveCard.querySelector('button.switch')!;
+    const driveInputs = driveCard.querySelectorAll('input.input');
+    const hfInput = driveInputs[0] as HTMLInputElement;
+    const pathInput = driveInputs[driveInputs.length - 1] as HTMLInputElement;
+
+    await user.type(hfInput, 'token-unsaved-edit');
+    await user.clear(pathInput);
+    await user.type(pathInput, '/content/drive/MyDrive/unsaved-tauri-poll');
+    await user.click(driveSwitch); // toggles use_drive_cache false
+
+    const initialPolls = pollCount;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5300);
+    });
+
+    expect(pollCount).toBeGreaterThan(initialPolls);
+    expect(hfInput.value).toBe('token-unsaved-edit');
+    expect(pathInput.value).toBe('/content/drive/MyDrive/unsaved-tauri-poll');
+    expect(driveSwitch).not.toHaveClass('on');
+
+    unmount();
+
+    // Browser-preview mode (!isTauriEnv()) polls every 1200ms
+    delete window.__TAURI_INTERNALS__;
+    const preview = render(<App />);
+    await waitFor(() => {
+      expect(preview.getByTestId('topbar-account-switcher')).toHaveTextContent(
+        'primary@example.com'
+      );
+    });
+
+    await user.click(preview.getByRole('button', { name: /Ayarlar/i }));
+    const previewDriveCard = Array.from(preview.container.querySelectorAll('div.card')).find((c) =>
+      c.textContent?.includes('Drive')
+    )!;
+    const previewSwitch = previewDriveCard.querySelector('button.switch')!;
+    const previewInputs = previewDriveCard.querySelectorAll('input.input');
+    const previewPathInput = previewInputs[previewInputs.length - 1] as HTMLInputElement;
+
+    await user.click(previewSwitch);
+    await user.clear(previewPathInput);
+    await user.type(previewPathInput, '/content/drive/MyDrive/unsaved-preview-poll');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+
+    expect(previewSwitch).toHaveClass('on');
+    expect(previewPathInput.value).toBe('/content/drive/MyDrive/unsaved-preview-poll');
+  });
+
+  it('prevents an in-flight syncState poll started before a mutation from overwriting fresher post-mutation state', async () => {
+    let resolveStalePoll: ((d: DashboardState) => void) | null = null;
+    let getDashboardCall = 0;
+    const staleSnapshot = buildDashboard();
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'get_dashboard_state': {
+          getDashboardCall += 1;
+          if (getDashboardCall === 2) {
+            return new Promise<DashboardState>((resolve) => {
+              resolveStalePoll = resolve;
+            });
+          }
+          return structuredClone(currentDashboard);
+        }
+        case 'sync_tutorial_sha':
+          return structuredClone(currentDashboard.config);
+        case 'get_logs':
+        case 'get_mcp_activity':
+          return [];
+        case 'switch_account': {
+          const targetId = String(args?.accountId ?? '');
+          currentDashboard.active_account_id = targetId;
+          currentDashboard.accounts = currentDashboard.accounts.map((a) => ({
+            ...a,
+            is_active: a.id === targetId,
+          }));
+          const active = currentDashboard.accounts.find((a) => a.id === targetId);
+          if (active?.usage) currentDashboard.usage = structuredClone(active.usage);
+          return null;
+        }
+        default:
+          return null;
+      }
+    });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const fakeUser = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+
+    // Trigger periodic syncState poll #2 (remains pending)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(resolveStalePoll).not.toBeNull();
+
+    // Perform switch_account while poll #2 is in-flight
+    await fakeUser.click(screen.getByTestId('topbar-account-switcher'));
+    await fakeUser.click(screen.getByText('accb@example.com'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('accb@example.com');
+      expect(screen.getByText('55.0')).toBeInTheDocument();
+    });
+
+    // Now resolve the stale pre-mutation poll with old acc-a data
+    await act(async () => {
+      resolveStalePoll?.(staleSnapshot);
+    });
+
+    // Must remain acc-b (55.0), NOT revert to acc-a (98.4)
+    expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('accb@example.com');
+    expect(screen.getByText('55.0')).toBeInTheDocument();
+  });
+
+  it('suppresses toast error flash when abandoned loopback complete_add_account(null) rejects after Cancel or manual submit', async () => {
+    const user = userEvent.setup();
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    let rejectLoopback1!: (err: Error) => void;
+    let rejectLoopback2!: (err: Error) => void;
+    let resolveManual!: (acc: ColabAccountSummary) => void;
+    let loopbackCall = 0;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'get_dashboard_state':
+          return structuredClone(currentDashboard);
+        case 'sync_tutorial_sha':
+          return structuredClone(currentDashboard.config);
+        case 'get_logs':
+        case 'get_mcp_activity':
+          return [];
+        case 'start_add_account':
+          return {
+            auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=race',
+            state: 'race',
+            redirect_uri: 'http://127.0.0.1:44444/callback',
+          } satisfies OAuthPendingInfo;
+        case 'complete_add_account': {
+          const codeOrRedirect = args?.codeOrRedirect as string | null | undefined;
+          if (codeOrRedirect == null) {
+            loopbackCall += 1;
+            const idx = loopbackCall;
+            return new Promise<ColabAccountSummary>((_, reject) => {
+              if (idx === 1) rejectLoopback1 = reject;
+              else rejectLoopback2 = reject;
+            });
+          }
+          return new Promise<ColabAccountSummary>((resolve) => {
+            resolveManual = resolve;
+          });
+        }
+        default:
+          return null;
+      }
+    });
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+
+    // 1. Cancel mid-loopback -> abandoned complete_add_account(null) rejects -> NO .toast error flash
+    await user.click(screen.getByRole('button', { name: /add account/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Automatic Sign-In/i }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByTestId('oauth-pending-box')).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectLoopback1(new Error('Loopback timed out after 180s'));
+    });
+
+    expect(container.querySelector('.toast')).toBeNull();
+    expect(screen.queryByTestId('accounts-error-box')).not.toBeInTheDocument();
+
+    // 2. Manual Submit Code mid-loopback -> manual succeeds -> abandoned loopback rejects -> NO error toast & manual account preserved
+    await user.click(screen.getByRole('button', { name: /add account/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Automatic Sign-In/i }));
+
+    const manualInput = screen.getByPlaceholderText(/http:\/\/127\.0\.0\.1:/i);
+    await user.type(manualInput, 'manual-code-race');
+    await user.click(screen.getByRole('button', { name: 'Submit Code' }));
+
+    const manualAccount: ColabAccountSummary = {
+      id: 'acc-manual',
+      email: 'manual@example.com',
+      label: 'Manual',
+      added_at: '2026-11-28T12:30:00Z',
+      is_active: false,
+      usage: {
+        ...currentDashboard.usage,
+        balance_cu: 88.8,
+        account_id: 'acc-manual',
+      },
+    };
+    currentDashboard.accounts.push(manualAccount);
+
+    await act(async () => {
+      resolveManual(structuredClone(manualAccount));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('manual@example.com')).toBeInTheDocument();
+      expect(screen.queryByTestId('oauth-pending-box')).not.toBeInTheDocument();
+    });
+
+    await act(async () => {
+      rejectLoopback2(new Error('OAuth callback listener closed before receiving authorization code.'));
+    });
+
+    const toastEl = container.querySelector('.toast');
+    if (toastEl) {
+      expect(toastEl.textContent).not.toMatch(/OAuth callback listener closed/i);
+      expect(toastEl.textContent).toContain('manual@example.com');
+    }
+    expect(screen.queryByTestId('accounts-error-box')).not.toBeInTheDocument();
+    expect(screen.getByText('manual@example.com')).toBeInTheDocument();
+
+    openSpy.mockRestore();
+  });
+
+  it('ignores stray usage-updated carrying non-null account_id when active_account_id is null (0 accounts)', async () => {
+    currentDashboard = buildDashboard({
+      accounts: [],
+      active_account_id: null,
+      usage: {
+        balance_cu: null,
+        usage_rate_per_hour: null,
+        active_assignments: 0,
+        session_cu_spent: 0,
+        daily_cu_spent: 0,
+        daily_date: '',
+        last_updated_at: null,
+        last_refreshed_at: null,
+        account_id: null,
+        guardrail_triggered: false,
+        guardrail_reason: null,
+        raw_output: null,
+      },
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('No account');
+    });
+    expect(document.querySelector('[data-tour="topbar-cu"]')).toHaveTextContent('—');
+
+    // Stray event with non-null account_id must NOT leak into TopBar when active_account_id === null
+    act(() => {
+      listeners.get('usage-updated')?.({
+        payload: {
+          balance_cu: 55.0,
+          usage_rate_per_hour: 1.5,
+          active_assignments: 1,
+          session_cu_spent: 1.0,
+          daily_cu_spent: 2.0,
+          daily_date: '2026-11-28',
+          last_updated_at: '2026-11-28T12:30:00Z',
+          last_refreshed_at: '2026-11-28T12:30:00Z',
+          account_id: 'acc-b',
+          guardrail_triggered: false,
+          guardrail_reason: null,
+          raw_output: null,
+        },
+      });
+    });
+
+    expect(document.querySelector('[data-tour="topbar-cu"]')).toHaveTextContent('—');
+    expect(screen.queryByText('55.0')).not.toBeInTheDocument();
+
+    // Legacy single-account mode (account_id: null) still updates TopBar
+    act(() => {
+      listeners.get('usage-updated')?.({
+        payload: {
+          balance_cu: 64.2,
+          usage_rate_per_hour: 0.0,
+          active_assignments: 0,
+          session_cu_spent: 0,
+          daily_cu_spent: 0.5,
+          daily_date: '2026-11-28',
+          last_updated_at: '2026-11-28T12:31:00Z',
+          last_refreshed_at: '2026-11-28T12:31:00Z',
+          account_id: null,
+          guardrail_triggered: false,
+          guardrail_reason: null,
+          raw_output: null,
+        },
+      });
+    });
+
+    expect(screen.getByText('64.2')).toBeInTheDocument();
+  });
+
+  it('surfaces global Drive auth banner across Dashboard and Chat WakeStatusCard and clears on confirm', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId('service-drive-indicator')).toHaveLength(3);
+    });
+
+    act(() => {
+      listeners.get('service-state-changed')?.({
+        payload: {
+          ...currentDashboard.services.qwen_vl,
+          status: 'starting',
+          progress: {
+            stage: 'mounting_drive',
+            stage_index: 2,
+            stage_total: 8,
+            percent: 10,
+            detail: 'Waiting for Google Drive authorization...',
+            last_log_line: null,
+            updated_at: null,
+          },
+        },
+      });
+      listeners.get('drive-state-changed')?.({
+        payload: {
+          drive_status: 'auth_required',
+          drive_auth_url: 'https://accounts.google.com/o/oauth2/auth?global=1',
+          drive_error: null,
+          drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+        },
+      });
+    });
+
+    const banner = await screen.findByTestId('global-drive-auth-banner');
+    expect(banner).toHaveTextContent('https://accounts.google.com/o/oauth2/auth?global=1');
+    expect(screen.getByTestId('service-drive-auth-qwen_vl')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Chat & Vision/i }));
+    expect(screen.getByTestId('global-drive-auth-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('wake-drive-auth-box')).toHaveTextContent(
+      'https://accounts.google.com/o/oauth2/auth?global=1'
+    );
+
+    await user.click(
+      within(screen.getByTestId('global-drive-auth-banner')).getByRole('button', {
+        name: /Confirm Drive Authorized/i,
+      })
+    );
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('confirm_drive_auth');
+      expect(screen.queryByTestId('global-drive-auth-banner')).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows onboarding when CLI/auth/Drive are unconfigured and persists Enable Drive Cache', async () => {
+    const user = userEvent.setup();
+    currentDashboard = buildDashboard({
+      accounts: [],
+      active_account_id: null,
+    });
+    currentDashboard.config.use_drive_cache = false;
+    currentDashboard.config.onboarding_dismissed = false;
+    currentSetupStatus = {
+      cli_found: false,
+      cli_path: null,
+      cli_version: null,
+      authenticated: false,
+      error: 'colab not found',
+      accounts_count: 0,
+      use_drive_cache: false,
+      drive_status: 'disabled',
+      drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+      onboarding_dismissed: false,
+    };
+
+    render(<App />);
+
+    const card = await screen.findByTestId('onboarding-setup-card');
+    expect(card).toHaveTextContent('uv tool install google-colab-cli');
+    expect(card).toHaveTextContent('No account linked');
+
+    const pathInput = screen.getByTestId('onboarding-drive-path');
+    await user.clear(pathInput);
+    await user.type(pathInput, '/content/drive/MyDrive/custom-onboarding');
+    await user.click(screen.getByTestId('onboarding-enable-drive'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('save_config', {
+        config: expect.objectContaining({
+          use_drive_cache: true,
+          drive_cache_path: '/content/drive/MyDrive/custom-onboarding',
+          onboarding_dismissed: true,
+        }),
+      });
+      expect(screen.queryByTestId('onboarding-setup-card')).not.toBeInTheDocument();
+    });
+  });
+
+  it('allows skipping onboarding without blocking service usage and reopens from Settings', async () => {
+    const user = userEvent.setup();
+    currentDashboard.config.use_drive_cache = false;
+    currentDashboard.config.onboarding_dismissed = false;
+    currentSetupStatus = {
+      cli_found: true,
+      cli_path: '/usr/bin/colab',
+      cli_version: '0.9.0',
+      authenticated: true,
+      error: null,
+      accounts_count: 2,
+      use_drive_cache: false,
+      drive_status: 'disabled',
+      drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+      onboarding_dismissed: false,
+    };
+
+    render(<App />);
+
+    await screen.findByTestId('onboarding-setup-card');
+    await user.click(screen.getByTestId('onboarding-skip'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('dismiss_onboarding', { dismissed: true });
+      expect(screen.queryByTestId('onboarding-setup-card')).not.toBeInTheDocument();
+    });
+
+    // Services remain startable after skipping onboarding
+    const startButtons = screen.getAllByRole('button', { name: 'Start' });
+    await user.click(startButtons[0]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('start_service', { service: 'qwen_vl' });
+    });
+
+    // Settings Setup Check reopens onboarding and re-checks setup
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    const callsBefore = invokeMock.mock.calls.filter((c) => c[0] === 'check_colab_setup').length;
+    await user.click(screen.getByTestId('settings-setup-check-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('onboarding-setup-card')).toBeInTheDocument();
+      const callsAfter = invokeMock.mock.calls.filter((c) => c[0] === 'check_colab_setup').length;
+      expect(callsAfter).toBeGreaterThan(callsBefore);
+    });
+  });
+
+  it('recomputes dual router URLs immediately on port Save, opens SnippetsDrawer from TopBar, and sends Bearer auth from playgrounds', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ data: [{ b64_json: 'AA==' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-api-pill')).toHaveTextContent('127.0.0.1:8765');
+    });
+
+    // Navigate to Settings, change api_port to 9123 and generate an API key
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    const openaiRow = screen.getByTestId('settings-openai-url-row');
+    const apiCard = openaiRow.closest('div.card')!;
+    const portInput = apiCard.querySelector('input[type="number"]') as HTMLInputElement;
+
+    await user.clear(portInput);
+    await user.type(portInput, '9123');
+    await user.click(screen.getByRole('button', { name: tKeyOrRegex() }));
+    const generatedKey = (screen.getByTestId('settings-api-key-input') as HTMLInputElement).value;
+    expect(generatedKey).toMatch(/^sk-colab-/);
+
+    // Note: save_config mock intentionally does NOT update currentDashboard.api_base_url;
+    // handleSaveConfig must recompute api_base_url, openai_base_url, anthropic_base_url from saved.api_port!
+    await user.click(screen.getAllByRole('button', { name: 'Save' })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-api-pill')).toHaveTextContent('127.0.0.1:9123');
+      expect(screen.getByTestId('settings-openai-url-row')).toHaveTextContent(
+        'http://127.0.0.1:9123/openai/v1'
+      );
+      expect(screen.getByTestId('settings-anthropic-url-row')).toHaveTextContent(
+        'http://127.0.0.1:9123/anthropic'
+      );
+    });
+
+    // Open SnippetsDrawer from TopBar and verify Codex + Claude Code reflect new port & key
+    await user.click(screen.getByTestId('topbar-snippets-btn'));
+    const drawer = screen.getByTestId('snippets-drawer');
+    expect(drawer).toHaveTextContent('http://127.0.0.1:9123/openai/v1');
+    expect(drawer).toHaveTextContent(generatedKey);
+    await user.click(within(drawer).getByRole('button', { name: 'Claude Code' }));
+    expect(drawer).toHaveTextContent('http://127.0.0.1:9123/anthropic');
+    await user.click(drawer.querySelector('.modal-header button') as HTMLButtonElement);
+
+    // Navigate to FLUX Playground and verify live Tauri fetch hits /openai/v1 with Bearer key
+    await user.click(screen.getByRole('button', { name: /Image Studio/i }));
+    await user.type(screen.getByPlaceholderText(/Cinematic cyberpunk/i), 'Test prompt');
+    await user.click(screen.getByRole('button', { name: 'Generate' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:9123/openai/v1/images/generations',
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Authorization: `Bearer ${generatedKey}`,
+          }),
+        })
+      );
+    });
+
+    vi.unstubAllGlobals();
+
+    function tKeyOrRegex() {
+      return /^Generate$/i;
+    }
+  });
+
+  it('displays live VM resources from service-state-changed and dispatches selective vs all VM shutdown via TopBar confirmation', async () => {
+    const user = userEvent.setup();
+    currentDashboard.services.qwen_vl = {
+      ...currentDashboard.services.qwen_vl,
+      status: 'running',
+      tunnel_connected: true,
+      resources: {
+        gpu_name: 'NVIDIA A100-SXM4-80GB',
+        vram_used_mb: 22528,
+        vram_total_mb: 81920,
+        ram_used_mb: 16384,
+        ram_total_mb: 85504,
+        disk_used_gb: 42.5,
+        disk_total_gb: 235.7,
+        cpu_cores: 12,
+      },
+    };
+    currentDashboard.services.flux = {
+      ...currentDashboard.services.flux,
+      status: 'running',
+      tunnel_connected: true,
+      resources: {
+        gpu_name: 'NVIDIA L4',
+        vram_used_mb: 6144,
+        vram_total_mb: 24576,
+        ram_used_mb: 12288,
+        ram_total_mb: 54272,
+        disk_used_gb: 40.0,
+        disk_total_gb: 235.7,
+        cpu_cores: 12,
+      },
+    };
+    currentDashboard.services.tts_tr = {
+      ...currentDashboard.services.tts_tr,
+      status: 'running',
+      tunnel_connected: true,
+      resources: {
+        gpu_name: 'NVIDIA Tesla T4',
+        vram_used_mb: 2048,
+        vram_total_mb: 15360,
+        ram_used_mb: 4096,
+        ram_total_mb: 13312,
+        disk_used_gb: 20.0,
+        disk_total_gb: 112.6,
+        cpu_cores: 2,
+      },
+    };
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('service-resources-qwen_vl')).toHaveTextContent(
+        'NVIDIA A100-SXM4-80GB'
+      );
+    });
+    expect(screen.getByTestId('service-resources-qwen_vl')).toHaveTextContent('22.0 / 80.0 GB');
+    expect(screen.getByTestId('service-resources-flux')).toHaveTextContent('NVIDIA L4');
+    expect(screen.getByTestId('service-resources-tts_tr')).toHaveTextContent('NVIDIA Tesla T4');
+
+    // 1. Select single VM (flux) -> must emit stop_service (not kill_all_vms)
+    await user.click(screen.getByTestId('topbar-vm-shutdown'));
+    await user.click(screen.getByTestId('shutdown-option-flux'));
+    await user.click(screen.getByTestId('topbar-shutdown-selected-btn'));
+    const singleDialog = screen.getByTestId('shutdown-confirm-dialog');
+    expect(singleDialog).toHaveTextContent('Image Studio');
+    expect(singleDialog).not.toHaveTextContent('Chat & Vision');
+    await user.click(screen.getByTestId('confirm-shutdown'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('stop_service', { service: 'flux' });
+      expect(invokeMock).not.toHaveBeenCalledWith('kill_all_vms');
+      expect(screen.queryByTestId('service-resources-flux')).not.toBeInTheDocument();
+    });
+
+    // 2. Select 2 remaining VMs (qwen_vl + tts_tr) via checkboxes -> must emit stop_services
+    await user.click(screen.getByTestId('topbar-vm-shutdown'));
+    await user.click(screen.getByTestId('shutdown-option-qwen_vl'));
+    await user.click(screen.getByTestId('shutdown-option-tts_tr'));
+    await user.click(screen.getByTestId('topbar-shutdown-selected-btn'));
+    await user.click(screen.getByTestId('confirm-shutdown'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('stop_services', {
+        services: ['qwen_vl', 'tts_tr'],
+      });
+      expect(screen.queryByTestId('service-resources-qwen_vl')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('service-resources-tts_tr')).not.toBeInTheDocument();
+      expect(screen.getByTestId('topbar-vm-shutdown')).toBeDisabled();
+    });
+
+    // 3. Re-activate via service-state-changed and verify All VMs triggers kill_all_vms
+    act(() => {
+      listeners.get('service-state-changed')?.({
+        payload: {
+          ...currentDashboard.services.qwen_vl,
+          status: 'running',
+          tunnel_connected: true,
+          resources: {
+            gpu_name: 'NVIDIA A100-SXM4-80GB',
+            vram_used_mb: 22528,
+            vram_total_mb: 81920,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('service-resources-qwen_vl')).toHaveTextContent(
+        'NVIDIA A100-SXM4-80GB'
+      );
+      expect(screen.getByTestId('topbar-vm-shutdown')).not.toBeDisabled();
+    });
+
+    await user.click(screen.getByTestId('topbar-vm-shutdown'));
+    await user.click(screen.getByTestId('topbar-shutdown-all-option'));
+    await user.click(screen.getByTestId('confirm-shutdown'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('kill_all_vms');
+      expect(screen.queryByTestId('service-resources-qwen_vl')).not.toBeInTheDocument();
+    });
+  });
+
+  it('skips automatic check_colab_setup on mount when onboarding_dismissed is true and invokes it once when false', async () => {
+    currentDashboard.config.onboarding_dismissed = true;
+    const first = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-account-switcher')).toHaveTextContent('acca@example.com');
+    });
+    expect(invokeMock.mock.calls.filter((c) => c[0] === 'check_colab_setup')).toHaveLength(0);
+
+    // Explicit Settings check still invokes check_colab_setup
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Settings' }));
+    await userEvent.setup().click(screen.getByTestId('settings-setup-check-btn'));
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter((c) => c[0] === 'check_colab_setup')).toHaveLength(1);
+    });
+    first.unmount();
+
+    // When onboarding_dismissed is false, mount auto-checks check_colab_setup once
+    invokeMock.mockClear();
+    currentDashboard.config.onboarding_dismissed = false;
+    currentSetupStatus = {
+      cli_found: true,
+      cli_path: '/usr/bin/colab',
+      cli_version: '0.9.0',
+      authenticated: true,
+      error: null,
+      accounts_count: 2,
+      use_drive_cache: true,
+      drive_status: 'mounted',
+      drive_cache_path: '/content/drive/MyDrive/colab-dashboard-cache',
+      onboarding_dismissed: false,
+    };
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter((c) => c[0] === 'check_colab_setup')).toHaveLength(1);
+    });
+  });
+});

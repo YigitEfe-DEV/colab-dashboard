@@ -1,0 +1,482 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  ShieldAlert,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  AppConfig,
+  McpCallRecord,
+  McpCallStatus,
+  McpConnectionInfo,
+} from '../types/api';
+import type { Translations } from '../i18n/translations';
+import {
+  approveMcpCall,
+  clearMcpActivity,
+  getMcpConnectionInfo,
+  rejectMcpCall,
+} from '../api/tauri';
+import { DarkSelect, type DarkSelectOption } from './DarkSelect';
+
+interface McpPageProps {
+  config: AppConfig;
+  records: McpCallRecord[];
+  t: Translations;
+  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onRecordsChange: (updater: (prev: McpCallRecord[]) => McpCallRecord[]) => void;
+}
+
+function formatTime(ts: string): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  return d.toLocaleTimeString();
+}
+
+export const McpPage: React.FC<McpPageProps> = ({
+  config,
+  records,
+  t,
+  onSaveConfig,
+  onRecordsChange,
+}) => {
+  const [connInfo, setConnInfo] = useState<McpConnectionInfo | null>(null);
+  const [showSnippet, setShowSnippet] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [toolFilter, setToolFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | McpCallStatus>('all');
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [busyCallId, setBusyCallId] = useState<string | null>(null);
+  const [portDraft, setPortDraft] = useState<string>(String(config.mcp_port ?? 8766));
+  const [savingPort, setSavingPort] = useState(false);
+  const [portError, setPortError] = useState<string | null>(null);
+
+  const mcpEnabled = config.mcp_enabled ?? true;
+  const mcpPort = config.mcp_port ?? 8766;
+  const requireApproval = config.mcp_require_approval ?? false;
+
+  useEffect(() => {
+    setPortDraft(String(mcpPort));
+  }, [mcpPort]);
+
+  useEffect(() => {
+    void getMcpConnectionInfo()
+      .then(setConnInfo)
+      .catch(() => {});
+  }, [config.api_port, mcpPort, mcpEnabled, requireApproval]);
+
+  const pendingCalls = useMemo(
+    () => records.filter((r) => r.status === 'pending_approval'),
+    [records]
+  );
+
+  const toolOptions: DarkSelectOption[] = useMemo(() => {
+    const names = Array.from(new Set(records.map((r) => r.tool_name))).sort();
+    return [
+      { value: 'all', label: t.mcp.allTools },
+      ...names.map((n) => ({ value: n, label: n })),
+    ];
+  }, [records, t.mcp.allTools]);
+
+  const statusOptions: DarkSelectOption[] = [
+    { value: 'all', label: t.mcp.allStatuses },
+    { value: 'pending_approval', label: t.mcp.status.pending_approval },
+    { value: 'running', label: t.mcp.status.running },
+    { value: 'completed', label: t.mcp.status.completed },
+    { value: 'rejected', label: t.mcp.status.rejected },
+    { value: 'error', label: t.mcp.status.error },
+  ];
+
+  const filteredRecords = useMemo(() => {
+    return records.filter((r) => {
+      if (toolFilter !== 'all' && r.tool_name !== toolFilter) return false;
+      if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+      return true;
+    });
+  }, [records, toolFilter, statusFilter]);
+
+  const copyText = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleEnabled = async () => {
+    await onSaveConfig({ ...config, mcp_enabled: !mcpEnabled });
+  };
+
+  const handleToggleApproval = async (nextReq: boolean) => {
+    await onSaveConfig({ ...config, mcp_require_approval: nextReq });
+  };
+
+  const handleApplyPort = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number(portDraft);
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+      setPortError('1024–65535');
+      return;
+    }
+    if (parsed === mcpPort) {
+      setPortError(null);
+      return;
+    }
+    setSavingPort(true);
+    setPortError(null);
+    try {
+      await onSaveConfig({ ...config, mcp_port: parsed });
+    } catch (err) {
+      setPortError(String(err));
+      setPortDraft(String(mcpPort));
+    } finally {
+      setSavingPort(false);
+    }
+  };
+
+  const handleApprove = async (callId: string) => {
+    setBusyCallId(callId);
+    try {
+      const updated = await approveMcpCall(callId);
+      onRecordsChange((prev) => prev.map((r) => (r.id === callId ? updated : r)));
+    } finally {
+      setBusyCallId(null);
+    }
+  };
+
+  const handleReject = async (callId: string) => {
+    setBusyCallId(callId);
+    try {
+      const updated = await rejectMcpCall(callId, 'Rejected from UI');
+      onRecordsChange((prev) => prev.map((r) => (r.id === callId ? updated : r)));
+    } finally {
+      setBusyCallId(null);
+    }
+  };
+
+  const handleClear = async () => {
+    await clearMcpActivity();
+    onRecordsChange(() => []);
+  };
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const stdioCmd = connInfo
+    ? `${connInfo.stdio_command} ${connInfo.stdio_args.join(' ')}`
+    : 'colab-dashboard --mcp';
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16, flex: 1, minHeight: 0 }}>
+      <div className="section-header">
+        <h2>{t.mcp.title}</h2>
+      </div>
+
+      {/* Top Controls & Connection Info */}
+      <div className="card" data-tour="mcp-controls" style={{ gap: 12 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>{t.mcp.enabledLabel}</span>
+              <button
+                type="button"
+                className={`switch ${mcpEnabled ? 'on' : ''}`}
+                onClick={() => void handleToggleEnabled()}
+                aria-label={t.mcp.enabledLabel}
+              />
+            </div>
+
+            <div className="tabs">
+              <button
+                type="button"
+                className={`tab-btn ${!requireApproval ? 'active' : ''}`}
+                onClick={() => void handleToggleApproval(false)}
+              >
+                {t.mcp.modeDirect}
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${requireApproval ? 'active' : ''}`}
+                onClick={() => void handleToggleApproval(true)}
+              >
+                {t.mcp.modeApproval}
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleApplyPort(e)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t.mcp.portLabel}</span>
+              <input
+                className="input"
+                type="number"
+                min={1024}
+                max={65535}
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                aria-label={t.mcp.portLabel}
+                style={{ width: 84, fontFamily: 'var(--font-mono)', fontSize: 12, padding: '5px 8px' }}
+              />
+              <button
+                type="submit"
+                className="btn btn-sm"
+                disabled={savingPort || Number(portDraft) === mcpPort}
+              >
+                {t.mcp.applyPort}
+              </button>
+            </form>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowSnippet((v) => !v)}
+            >
+              <Code2 size={13} />
+              {showSnippet ? t.mcp.hideSnippet : t.mcp.showSnippet}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={!connInfo}
+              onClick={() => connInfo && void copyText('snippet', connInfo.config_snippet_json)}
+            >
+              {copiedId === 'snippet' ? <Check size={13} /> : <Copy size={13} />}
+              {copiedId === 'snippet' ? t.mcp.snippetCopied : t.mcp.copySnippet}
+            </button>
+          </div>
+        </div>
+
+        {/* HTTP & Stdio Endpoints */}
+        {portError && <div className="service-error-box">{portError}</div>}
+        <div className="row-2">
+          <div className="toggle-row">
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t.mcp.httpEndpoint}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
+              onClick={() => connInfo && void copyText('http', connInfo.http_url)}
+            >
+              <span>{connInfo?.http_url ?? `http://127.0.0.1:${mcpPort}/mcp`}</span>
+              {copiedId === 'http' ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+            </button>
+          </div>
+
+          <div className="toggle-row">
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t.mcp.stdioCommand}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, maxWidth: 320 }}
+              onClick={() => void copyText('stdio', stdioCmd)}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{stdioCmd}</span>
+              {copiedId === 'stdio' ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+            </button>
+          </div>
+        </div>
+
+        {showSnippet && connInfo && (
+          <pre className="code-block" style={{ margin: 0 }}>
+            {connInfo.config_snippet_json}
+          </pre>
+        )}
+      </div>
+
+      {/* Pending Approval Gate */}
+      {pendingCalls.length > 0 && (
+        <div className="card mcp-pending-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#fbbf24' }}>
+            <ShieldAlert size={16} />
+            <strong style={{ fontSize: 13.5 }}>
+              {t.mcp.pendingTitle} ({pendingCalls.length})
+            </strong>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {pendingCalls.map((call) => (
+              <div key={call.id} className="mcp-pending-row">
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontFamily: 'var(--font-mono)', fontSize: 13 }}>
+                      {call.tool_name}
+                    </strong>
+                    {call.target_service && <span className="meta-tag">{call.target_service}</span>}
+                    {call.model_id && <span className="meta-tag">{call.model_id}</span>}
+                    {call.gpu && <span className="meta-tag warn">{call.gpu}</span>}
+                  </div>
+                  <pre className="code-block" style={{ padding: '7px 10px', fontSize: 11.5 }}>
+                    {call.arguments_preview}
+                  </pre>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-success btn-sm"
+                    disabled={busyCallId === call.id}
+                    onClick={() => void handleApprove(call.id)}
+                  >
+                    <Check size={13} />
+                    {t.mcp.approve}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger-soft btn-sm"
+                    disabled={busyCallId === call.id}
+                    onClick={() => void handleReject(call.id)}
+                  >
+                    <X size={13} />
+                    {t.mcp.reject}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Live Filterable MCP Audit Feed */}
+      <div
+        className="console-card"
+        data-tour="mcp-feed"
+        style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 280 }}
+      >
+        <div className="console-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <strong style={{ fontSize: 13 }}>{t.mcp.auditTitle}</strong>
+            <div style={{ width: 170 }}>
+              <DarkSelect
+                value={toolFilter}
+                options={toolOptions}
+                onChange={setToolFilter}
+                ariaLabel={t.mcp.allTools}
+              />
+            </div>
+            <div style={{ width: 160 }}>
+              <DarkSelect
+                value={statusFilter}
+                options={statusOptions}
+                onChange={(v) => setStatusFilter(v as 'all' | McpCallStatus)}
+                ariaLabel={t.mcp.allStatuses}
+              />
+            </div>
+          </div>
+
+          <button type="button" className="btn btn-sm" onClick={() => void handleClear()}>
+            <Trash2 size={12} />
+            {t.mcp.clearAudit}
+          </button>
+        </div>
+
+        <div className="mcp-audit-list">
+          {filteredRecords.length === 0 ? (
+            <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
+              {t.mcp.emptyAudit}
+            </div>
+          ) : (
+            filteredRecords.map((rec) => {
+              const expanded = Boolean(expandedIds[rec.id]);
+              return (
+                <div key={rec.id} className="mcp-audit-item">
+                  <button
+                    type="button"
+                    className="mcp-audit-summary"
+                    onClick={() => toggleExpand(rec.id)}
+                  >
+                    {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <span className="log-ts">{formatTime(rec.timestamp)}</span>
+                    <strong style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }}>
+                      {rec.tool_name}
+                    </strong>
+                    <span className="compact-tags">
+                      {rec.target_service && <span className="meta-tag">{rec.target_service}</span>}
+                      {rec.model_id && <span className="meta-tag">{rec.model_id}</span>}
+                      {rec.gpu && <span className="meta-tag warn">{rec.gpu}</span>}
+                    </span>
+                    <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      {rec.duration_ms != null && (
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {rec.duration_ms}ms
+                        </span>
+                      )}
+                      <span className={`mcp-status-pill ${rec.status}`}>
+                        {t.mcp.status[rec.status]}
+                      </span>
+                    </span>
+                  </button>
+
+                  {expanded && (
+                    <div className="mcp-audit-details">
+                      <div className="field">
+                        <label>{t.mcp.argumentsLabel}</label>
+                        <pre className="code-block" style={{ fontSize: 11.5 }}>
+                          {rec.arguments_preview || '{}'}
+                        </pre>
+                      </div>
+                      {rec.result_preview && (
+                        <div className="field">
+                          <label>{t.mcp.resultLabel}</label>
+                          <pre className="code-block" style={{ fontSize: 11.5 }}>
+                            {rec.result_preview}
+                          </pre>
+                        </div>
+                      )}
+                      {rec.error && <div className="service-error-box">{rec.error}</div>}
+                      {rec.replay_recipe != null && (
+                        <div className="field">
+                          <label>
+                            <span>{t.mcp.replayLabel}</span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                void copyText(
+                                  `replay-${rec.id}`,
+                                  JSON.stringify(rec.replay_recipe, null, 2)
+                                )
+                              }
+                            >
+                              {copiedId === `replay-${rec.id}` ? (
+                                <Check size={12} color="#10b981" />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                              {copiedId === `replay-${rec.id}` ? t.snippets.copied : t.snippets.copy}
+                            </button>
+                          </label>
+                          <pre className="code-block" style={{ fontSize: 11.5 }}>
+                            {JSON.stringify(rec.replay_recipe, null, 2)}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

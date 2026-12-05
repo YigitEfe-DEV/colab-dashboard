@@ -1,0 +1,184 @@
+import React, { useEffect, useState } from 'react';
+import { CheckCircle2, HardDrive, RefreshCw, Terminal, Users, X } from 'lucide-react';
+import type { ColabSetupStatus } from '../types/api';
+import type { Translations } from '../i18n/translations';
+
+interface OnboardingSetupCardProps {
+  setupStatus: ColabSetupStatus | null;
+  accountsCount: number;
+  useDriveCache: boolean;
+  driveCachePath: string;
+  checking: boolean;
+  t: Translations;
+  onRecheckSetup: () => Promise<void> | void;
+  onOpenAccountsSettings: () => void;
+  onEnableDriveCache: (cachePath: string) => Promise<void>;
+  onSkip: () => Promise<void> | void;
+}
+
+export const OnboardingSetupCard: React.FC<OnboardingSetupCardProps> = ({
+  setupStatus,
+  accountsCount,
+  useDriveCache,
+  driveCachePath,
+  checking,
+  t,
+  onRecheckSetup,
+  onOpenAccountsSettings,
+  onEnableDriveCache,
+  onSkip,
+}) => {
+  const [pathDraft, setPathDraft] = useState(driveCachePath);
+  const [enabling, setEnabling] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPathDraft(driveCachePath);
+  }, [driveCachePath]);
+
+  const cliOk = setupStatus ? setupStatus.cli_found : null;
+  const authOk = setupStatus ? accountsCount > 0 || setupStatus.authenticated : accountsCount > 0;
+
+  const handleEnable = async () => {
+    const trimmed = pathDraft.trim() || driveCachePath;
+    setEnabling(true);
+    setActionError(null);
+    try {
+      await onEnableDriveCache(trimmed);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnabling(false);
+    }
+  };
+
+  return (
+    <section className="onboarding-card" data-testid="onboarding-setup-card">
+      <div className="onboarding-header">
+        <h3>{t.onboarding.title}</h3>
+        <div className="onboarding-header-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={checking}
+            onClick={() => void onRecheckSetup()}
+          >
+            <RefreshCw size={13} className={checking ? 'spin' : ''} />
+            {t.onboarding.recheck}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            data-testid="onboarding-dismiss"
+            onClick={() => void onSkip()}
+            aria-label={t.onboarding.dismiss}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div className="onboarding-steps">
+        {/* 1. Colab CLI */}
+        <div className="onboarding-step-row">
+          <div className="onboarding-step-info">
+            <div className="onboarding-step-title">
+              <Terminal size={14} />
+              <span>{t.onboarding.cliLabel}</span>
+              <span
+                className={`onboarding-step-badge ${
+                  cliOk === true ? 'ok' : cliOk === false ? 'warn' : ''
+                }`}
+              >
+                {cliOk === true
+                  ? setupStatus?.cli_version || t.onboarding.cliOk
+                  : cliOk === false
+                  ? t.onboarding.cliMissing
+                  : '...'}
+              </span>
+            </div>
+            {cliOk === false && (
+              <code className="onboarding-code">{t.onboarding.cliInstallCmd}</code>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Colab Account */}
+        <div className="onboarding-step-row">
+          <div className="onboarding-step-info">
+            <div className="onboarding-step-title">
+              <Users size={14} />
+              <span>{t.onboarding.authLabel}</span>
+              <span className={`onboarding-step-badge ${authOk ? 'ok' : 'warn'}`}>
+                {authOk ? t.onboarding.authOk : t.onboarding.authMissing}
+              </span>
+            </div>
+          </div>
+          {!authOk && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onOpenAccountsSettings}
+            >
+              {t.onboarding.openAccounts}
+            </button>
+          )}
+        </div>
+
+        {/* 3. Google Drive Model Cache (Recommended) */}
+        <div className="onboarding-step-row onboarding-drive-row">
+          <div className="onboarding-step-info">
+            <div className="onboarding-step-title">
+              <HardDrive size={14} color="#34d399" />
+              <span>{t.onboarding.driveLabel}</span>
+              {useDriveCache && (
+                <span className="onboarding-step-badge ok">
+                  <CheckCircle2 size={11} />
+                  {t.onboarding.driveReady}
+                </span>
+              )}
+            </div>
+            <p className="onboarding-step-body">{t.onboarding.driveBody}</p>
+
+            {!useDriveCache && (
+              <div className="onboarding-drive-form">
+                <label className="onboarding-drive-label">
+                  <span>{t.onboarding.drivePathLabel}</span>
+                  <input
+                    className="input"
+                    data-testid="onboarding-drive-path"
+                    value={pathDraft}
+                    onChange={(e) => setPathDraft(e.target.value)}
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                  />
+                </label>
+                <div className="onboarding-drive-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-success"
+                    data-testid="onboarding-enable-drive"
+                    disabled={enabling}
+                    onClick={handleEnable}
+                  >
+                    {enabling ? t.onboarding.enablingDrive : t.onboarding.enableDrive}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    data-testid="onboarding-skip"
+                    disabled={enabling}
+                    onClick={() => void onSkip()}
+                  >
+                    {t.onboarding.skipForNow}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {actionError && <div className="service-error-box">{actionError}</div>}
+    </section>
+  );
+};

@@ -1,0 +1,413 @@
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { ServiceCard } from './ServiceCard';
+import { translations } from '../i18n/translations';
+import type { DriveStatus, ModelEntry, ServiceConfig, ServiceRuntimeState } from '../types/api';
+
+const baseConfig: ServiceConfig = {
+  selected_model_id: 'qwen25-vl-7b-abliterated',
+  gpu: 'T4',
+  high_mem: false,
+  idle_timeout_minutes: 15,
+  local_port: 18001,
+};
+
+const baseRuntime: ServiceRuntimeState = {
+  service: 'qwen_vl',
+  status: 'sleeping',
+  session_name: 'colabdash-qwen_vl',
+  active_model_id: null,
+  local_port: 18001,
+  started_at: null,
+  last_activity_at: null,
+  error_message: null,
+  tunnel_connected: false,
+};
+
+const models: ModelEntry[] = [
+  {
+    id: 'qwen25-vl-7b-abliterated',
+    service: 'qwen_vl',
+    name: 'Qwen 2.5 VL 7B',
+    hf_repo: 'example/qwen25-vl-7b',
+    recommended_gpu: 'T4',
+    vram_gb: 15,
+    description_en: '7B VLM',
+    description_tr: '7B VLM',
+    supports_vision: true,
+    supports_voice_clone: false,
+    default_voice: null,
+    requires_hf_token: false,
+    custom_allowed: true,
+    is_custom: false,
+  },
+];
+
+describe('ServiceCard Drive indicator', () => {
+  const t = translations.en;
+
+  it.each<[DriveStatus, string]>([
+    ['mounted', 'Drive: Mounted'],
+    ['configured', 'Drive: Ready'],
+    ['auth_required', 'Drive: Auth Req'],
+    ['mounting', 'Drive: Mounting'],
+    ['error', 'Drive: Error'],
+    ['disabled', 'Drive: Disabled'],
+  ])('renders %s status when useDriveCache is enabled', (status, expectedText) => {
+    render(
+      <ServiceCard
+        serviceId="qwen_vl"
+        config={baseConfig}
+        runtime={baseRuntime}
+        models={models}
+        t={t}
+        busy={false}
+        useDriveCache={true}
+        driveStatus={status}
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('service-drive-indicator')).toHaveTextContent(expectedText);
+  });
+
+  it('renders Drive: Off when useDriveCache is disabled', () => {
+    render(
+      <ServiceCard
+        serviceId="qwen_vl"
+        config={baseConfig}
+        runtime={baseRuntime}
+        models={models}
+        t={t}
+        busy={false}
+        useDriveCache={false}
+        driveStatus="mounted"
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('service-drive-indicator')).toHaveTextContent('Drive: Off');
+  });
+
+  it('renders inline Drive auth box while starting and triggers onConfirmDriveAuth', async () => {
+    const user = userEvent.setup();
+    const onConfirmDriveAuth = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ServiceCard
+        serviceId="qwen_vl"
+        config={baseConfig}
+        runtime={{
+          ...baseRuntime,
+          status: 'starting',
+          progress: {
+            stage: 'mounting_drive',
+            stage_index: 2,
+            stage_total: 8,
+            percent: 10,
+            detail: 'Waiting for Google Drive authorization...',
+            last_log_line: null,
+            updated_at: null,
+          },
+        }}
+        models={models}
+        t={t}
+        busy={false}
+        useDriveCache={true}
+        driveStatus="auth_required"
+        driveAuthUrl="https://accounts.google.com/o/oauth2/auth?svc=1"
+        onConfirmDriveAuth={onConfirmDriveAuth}
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+
+    const authBox = screen.getByTestId('service-drive-auth-qwen_vl');
+    expect(authBox).toBeInTheDocument();
+    expect(authBox.querySelector('a[href="https://accounts.google.com/o/oauth2/auth?svc=1"]')).not.toBeNull();
+    await user.click(screen.getByRole('button', { name: /Confirm Drive Authorized/i }));
+    expect(onConfirmDriveAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('catches confirm_drive_auth rejection, avoids unhandled rejection, renders inline error, and clears on retry or status change', async () => {
+    const user = userEvent.setup();
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledWindow = (ev: PromiseRejectionEvent) => {
+      unhandledRejections.push(ev.reason);
+    };
+    window.addEventListener('unhandledrejection', onUnhandledWindow);
+
+    try {
+      const onConfirmDriveAuth = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Drive auth verification failed'))
+        .mockResolvedValueOnce(undefined);
+
+      const startingRuntime: ServiceRuntimeState = {
+        ...baseRuntime,
+        status: 'starting',
+        progress: {
+          stage: 'mounting_drive',
+          stage_index: 2,
+          stage_total: 8,
+          percent: 10,
+          detail: 'Waiting for Google Drive authorization...',
+          last_log_line: null,
+          updated_at: null,
+        },
+      };
+
+      const { rerender } = render(
+        <ServiceCard
+          serviceId="qwen_vl"
+          config={baseConfig}
+          runtime={startingRuntime}
+          models={models}
+          t={t}
+          busy={false}
+          useDriveCache={true}
+          driveStatus="auth_required"
+          driveAuthUrl="https://accounts.google.com/o/oauth2/auth?svc=2"
+          onConfirmDriveAuth={onConfirmDriveAuth}
+          onConfigChange={vi.fn()}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onOpenPlayground={vi.fn()}
+        />
+      );
+
+      const confirmBtn = screen.getByRole('button', { name: /Confirm Drive Authorized/i });
+      await user.click(confirmBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const authBox = screen.getByTestId('service-drive-auth-qwen_vl');
+      expect(authBox).toHaveTextContent('Drive auth verification failed');
+      expect(confirmBtn).not.toBeDisabled();
+      expect(unhandledRejections).toHaveLength(0);
+
+      // Retrying clears the inline error
+      await user.click(confirmBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(authBox).not.toHaveTextContent('Drive auth verification failed');
+      expect(onConfirmDriveAuth).toHaveBeenCalledTimes(2);
+      expect(unhandledRejections).toHaveLength(0);
+
+      // Re-fail then transition driveStatus away from auth_required and back: error clears
+      onConfirmDriveAuth.mockRejectedValueOnce(new Error('Second failure'));
+      await user.click(confirmBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(screen.getByTestId('service-drive-auth-qwen_vl')).toHaveTextContent('Second failure');
+
+      rerender(
+        <ServiceCard
+          serviceId="qwen_vl"
+          config={baseConfig}
+          runtime={startingRuntime}
+          models={models}
+          t={t}
+          busy={false}
+          useDriveCache={true}
+          driveStatus="mounting"
+          driveAuthUrl="https://accounts.google.com/o/oauth2/auth?svc=2"
+          onConfirmDriveAuth={onConfirmDriveAuth}
+          onConfigChange={vi.fn()}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onOpenPlayground={vi.fn()}
+        />
+      );
+      rerender(
+        <ServiceCard
+          serviceId="qwen_vl"
+          config={baseConfig}
+          runtime={startingRuntime}
+          models={models}
+          t={t}
+          busy={false}
+          useDriveCache={true}
+          driveStatus="auth_required"
+          driveAuthUrl="https://accounts.google.com/o/oauth2/auth?svc=2"
+          onConfirmDriveAuth={onConfirmDriveAuth}
+          onConfigChange={vi.fn()}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onOpenPlayground={vi.fn()}
+        />
+      );
+
+      expect(screen.getByTestId('service-drive-auth-qwen_vl')).not.toHaveTextContent(
+        'Second failure'
+      );
+    } finally {
+      window.removeEventListener('unhandledrejection', onUnhandledWindow);
+    }
+  });
+});
+
+describe('ServiceCard live VM resources (F13)', () => {
+  it('renders GPU, VRAM, RAM, Disk, and CPU telemetry only when running (EN & TR)', () => {
+    const runningRuntime: ServiceRuntimeState = {
+      ...baseRuntime,
+      status: 'running',
+      tunnel_connected: true,
+      resources: {
+        gpu_name: 'NVIDIA A100-SXM4-80GB',
+        gpu_model: 'NVIDIA A100-SXM4-80GB',
+        vram_used_mb: 22528,
+        vram_total_mb: 81920,
+        ram_used_mb: 16384,
+        ram_total_mb: 85504,
+        disk_used_gb: 42.5,
+        disk_total_gb: 235.7,
+        cpu_cores: 12,
+      },
+    };
+
+    const { container, rerender } = render(
+      <ServiceCard
+        serviceId="qwen_vl"
+        config={baseConfig}
+        runtime={runningRuntime}
+        models={models}
+        t={translations.en}
+        busy={false}
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+
+    const card = screen.getByTestId('service-card-qwen_vl');
+    const resBox = screen.getByTestId('service-resources-qwen_vl');
+    expect(card).toContainElement(resBox);
+    expect(resBox).toHaveTextContent('NVIDIA A100-SXM4-80GB');
+    expect(resBox).toHaveTextContent('22.0 / 80.0 GB');
+    expect(resBox).toHaveTextContent('16.0 / 83.5 GB');
+    expect(resBox).toHaveTextContent('42.5 / 235.7 GB');
+    expect(resBox).toHaveTextContent('12 cores');
+    expect(container.querySelectorAll('.eyebrow')).toHaveLength(0);
+    expect(container.querySelectorAll('select')).toHaveLength(0);
+
+    // Turkish labels
+    rerender(
+      <ServiceCard
+        serviceId="qwen_vl"
+        config={baseConfig}
+        runtime={runningRuntime}
+        models={models}
+        t={translations.tr}
+        busy={false}
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId('service-resources-qwen_vl')).toHaveTextContent('12 çekirdek');
+
+    // Non-running statuses hide telemetry even if stale resources exist
+    for (const status of ['sleeping', 'starting', 'stopping', 'error'] as const) {
+      rerender(
+        <ServiceCard
+          serviceId="qwen_vl"
+          config={baseConfig}
+          runtime={{ ...runningRuntime, status }}
+          models={models}
+          t={translations.en}
+          busy={false}
+          onConfigChange={vi.fn()}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onOpenPlayground={vi.fn()}
+        />
+      );
+      expect(screen.queryByTestId('service-resources-qwen_vl')).not.toBeInTheDocument();
+      expect(card).not.toHaveTextContent('A100-SXM4');
+      expect(card).not.toHaveTextContent('VRAM');
+    }
+  });
+
+  it('guards zero/null/overflow resource values against NaN, Infinity, undefined, and clamps widths to [0, 100]', () => {
+    const { rerender } = render(
+      <ServiceCard
+        serviceId="flux"
+        config={{ ...baseConfig, local_port: 18002 }}
+        runtime={{
+          ...baseRuntime,
+          service: 'flux',
+          status: 'running',
+          resources: {
+            gpu_name: 'CPU',
+            vram_used_mb: 0,
+            vram_total_mb: 0,
+            ram_used_mb: null,
+            ram_total_mb: 16384,
+            disk_used_gb: 10,
+            disk_total_gb: 0,
+            cpu_cores: null,
+          },
+        }}
+        models={models}
+        t={translations.en}
+        busy={false}
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+
+    const box = screen.getByTestId('service-resources-flux');
+    expect(box).toHaveTextContent('CPU');
+    expect(box).toHaveTextContent('— / 16.0 GB');
+    expect(box.textContent).not.toMatch(/NaN|Infinity|undefined/);
+
+    rerender(
+      <ServiceCard
+        serviceId="flux"
+        config={{ ...baseConfig, local_port: 18002 }}
+        runtime={{
+          ...baseRuntime,
+          service: 'flux',
+          status: 'running',
+          resources: {
+            gpu_model: 'NVIDIA H100 80GB HBM3',
+            vram_used_mb: 90000,
+            vram_total_mb: 81920,
+            ram_used_mb: 85000,
+            ram_total_mb: 85504,
+            disk_used_gb: 235.0,
+            disk_total_gb: 235.7,
+            cpu_cores: 64,
+          },
+        }}
+        models={models}
+        t={translations.en}
+        busy={false}
+        onConfigChange={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onOpenPlayground={vi.fn()}
+      />
+    );
+
+    const fills = Array.from(
+      screen.getByTestId('service-resources-flux').querySelectorAll('.vm-resource-fill')
+    ) as HTMLElement[];
+    expect(fills.length).toBeGreaterThan(0);
+    for (const fill of fills) {
+      const pct = parseFloat(fill.style.width);
+      expect(pct).toBeGreaterThanOrEqual(0);
+      expect(pct).toBeLessThanOrEqual(100);
+    }
+  });
+});

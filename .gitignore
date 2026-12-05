@@ -1,0 +1,41 @@
+# Rust / Tauri
+target/
+src-tauri/target/
+**/target/
+*.rs.bk
+
+# Frontend / Node / Bun
+node_modules/
+ui/node_modules/
+**/node_modules/
+dist/
+ui/dist/
+**/dist/
+*.local
+
+# Python / E2E
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+.pytest_cache/
+.tia-receipts/
+.venv/
+e2e/.venv/
+
+# Runtime, secrets & agent metadata
+.agents/
+.env
+.env.*
+authorized_user.json
+sessions.json
+accounts.json
+*.pem
+*.key
+*id_rsa*
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log

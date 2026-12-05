@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Opaque-box E2E shim for `nvidia-smi` GPU telemetry queries."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import fcntl
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+def _read_state(state_file: Optional[Path]) -> Dict[str, Any]:
+    if state_file is None or not state_file.exists():
+        return {}
+    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+            return json.loads(raw) if raw.strip() else {}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _append_audit_log(log_file: Optional[Path], entry: Dict[str, Any]) -> None:
+    if log_file is None:
+        return
+    lock_path = log_file.with_suffix(log_file.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    entry.setdefault("ts", time.time())
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _get_arg(argv: List[str], prefix: str) -> Optional[str]:
+    for i, tok in enumerate(argv):
+        if tok.startswith(prefix + "="):
+            return tok.split("=", 1)[1]
+        if tok == prefix and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def main() -> int:
+    raw_argv = sys.argv[1:]
+    sf_str = os.environ.get("COLAB_E2E_STATE_FILE", "").strip()
+    lf_str = os.environ.get("COLAB_E2E_LOG_FILE", "").strip()
+    state_file = Path(sf_str) if sf_str else None
+    log_file = Path(lf_str) if lf_str else None
+
+    st = _read_state(state_file)
+    smi_cfg = st.get("nvidia_smi") or {}
+
+    fail = (
+        os.environ.get("E2E_NVIDIA_SMI_FAIL", "").strip() == "1"
+        or bool(smi_cfg.get("fail"))
+        or os.environ.get("E2E_ML_CUDA_AVAILABLE", "1") == "0"
+    )
+    gpu_name = (
+        os.environ.get("E2E_ML_GPU_NAME", "").strip()
+        or str(smi_cfg.get("gpu_name") or "NVIDIA L4")
+    )
+    env_vram_total = os.environ.get("E2E_ML_VRAM_GB", "").strip()
+    if env_vram_total != "":
+        vram_total_gb = float(env_vram_total)
+    elif smi_cfg.get("vram_total_gb") is not None:
+        vram_total_gb = float(smi_cfg["vram_total_gb"])
+    else:
+        vram_total_gb = 15.0
+
+    env_vram_used = os.environ.get("E2E_ML_VRAM_USED_GB", "").strip()
+    if env_vram_used != "":
+        vram_used_gb = float(env_vram_used)
+    elif smi_cfg.get("vram_used_gb") is not None:
+        vram_used_gb = float(smi_cfg["vram_used_gb"])
+    else:
+        vram_used_gb = 4.5
+    total_mib = int(round(vram_total_gb * 1024))
+    used_mib = int(round(vram_used_gb * 1024))
+    free_mib = max(0, total_mib - used_mib)
+
+    _append_audit_log(
+        log_file,
+        {
+            "tool": "nvidia-smi",
+            "argv": raw_argv,
+            "fail": fail,
+            "gpu_name": gpu_name,
+            "vram_used_mib": used_mib,
+            "vram_total_mib": total_mib,
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+        },
+    )
+
+    if fail:
+        print("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.", file=sys.stderr)
+        return 1
+
+    query_gpu = _get_arg(raw_argv, "--query-gpu")
+    if query_gpu:
+        fields = [f.strip() for f in query_gpu.split(",") if f.strip()]
+        values: List[str] = []
+        for field in fields:
+            if field in ("name", "gpu_name"):
+                values.append(gpu_name)
+            elif field == "memory.used":
+                values.append(str(used_mib))
+            elif field == "memory.total":
+                values.append(str(total_mib))
+            elif field == "memory.free":
+                values.append(str(free_mib))
+            elif field == "utilization.gpu":
+                values.append("12")
+            else:
+                values.append("0")
+        print(", ".join(values))
+        return 0
+
+    print(
+        f"+-----------------------------------------------------------------------------+\n"
+        f"| NVIDIA-SMI 550.54.15    Driver Version: 550.54.15    CUDA Version: 12.4     |\n"
+        f"| 0  {gpu_name:<24} On | 00000000:00:04.0 Off | 0 |\n"
+        f"| N/A   45C    P0    42W / 72W | {used_mib:>6}MiB / {total_mib:>6}MiB | 12% |\n"
+        f"+-----------------------------------------------------------------------------+"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

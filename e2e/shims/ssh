@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Opaque-box E2E shim for `ssh` port-forwarding tunnels."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import fcntl
+import json
+import os
+import selectors
+import signal
+import socket
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+_STOP_EVENT = threading.Event()
+_ACTIVE_SOCKETS: Set[socket.socket] = set()
+_ACTIVE_SOCKETS_LOCK = threading.Lock()
+
+
+def _close_all_active_sockets() -> None:
+    with _ACTIVE_SOCKETS_LOCK:
+        socks = list(_ACTIVE_SOCKETS)
+        _ACTIVE_SOCKETS.clear()
+    for s in socks:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _handle_sig(signum: int, frame: Any) -> None:  # noqa: ARG001
+    _STOP_EVENT.set()
+    _close_all_active_sockets()
+
+
+signal.signal(signal.SIGTERM, _handle_sig)
+signal.signal(signal.SIGINT, _handle_sig)
+
+
+def _read_state(state_file: Optional[Path]) -> Dict[str, Any]:
+    if state_file is None or not state_file.exists():
+        return {}
+    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+            return json.loads(raw) if raw.strip() else {}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _consume_drop_once(state_file: Optional[Path], local_port: Optional[int]) -> None:
+    if state_file is None or not state_file.exists():
+        return
+    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+            if not raw.strip():
+                return
+            st = json.loads(raw)
+            by_port = st.get("tunnels_by_local_port") or {}
+            key = str(local_port)
+            if key in by_port and isinstance(by_port[key], dict):
+                by_port[key]["drop_after_ms"] = 0
+                by_port[key]["drop_once"] = False
+                st["tunnels_by_local_port"] = by_port
+            elif isinstance(st.get("tunnel"), dict):
+                st["tunnel"]["drop_after_ms"] = 0
+                st["tunnel"]["drop_once"] = False
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".shim_state_",
+                suffix=".tmp",
+                dir=str(state_file.parent),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(st, f, indent=2, sort_keys=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, state_file)
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _append_audit_log(log_file: Optional[Path], entry: Dict[str, Any]) -> None:
+    if log_file is None:
+        return
+    lock_path = log_file.with_suffix(log_file.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    entry.setdefault("ts", time.time())
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _parse_ssh_args(argv: List[str]) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+    local_port: Optional[int] = None
+    remote_port: Optional[int] = None
+    proxy_command: Optional[str] = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "-L" and i + 1 < len(argv):
+            spec = argv[i + 1]
+            parts = spec.split(":")
+            if len(parts) == 4:
+                local_port = int(parts[1])
+                remote_port = int(parts[3])
+            elif len(parts) == 3:
+                local_port = int(parts[0])
+                remote_port = int(parts[2])
+            i += 2
+            continue
+        if tok == "-o" and i + 1 < len(argv):
+            opt = argv[i + 1]
+            if opt.startswith("ProxyCommand="):
+                proxy_command = opt.split("=", 1)[1]
+            i += 2
+            continue
+        if tok.startswith("-oProxyCommand="):
+            proxy_command = tok.split("=", 1)[1]
+        i += 1
+    return local_port, remote_port, proxy_command
+
+
+def _relay_pair(client_sock: socket.socket, upstream_sock: socket.socket) -> None:
+    with _ACTIVE_SOCKETS_LOCK:
+        _ACTIVE_SOCKETS.add(client_sock)
+        _ACTIVE_SOCKETS.add(upstream_sock)
+    sel = selectors.DefaultSelector()
+    sel.register(client_sock, selectors.EVENT_READ, upstream_sock)
+    sel.register(upstream_sock, selectors.EVENT_READ, client_sock)
+    try:
+        while not _STOP_EVENT.is_set():
+            events = sel.select(timeout=0.05)
+            for key, _ in events:
+                src: socket.socket = key.fileobj  # type: ignore[assignment]
+                dst: socket.socket = key.data
+                try:
+                    data = src.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                try:
+                    dst.sendall(data)
+                except OSError:
+                    return
+    finally:
+        sel.close()
+        with _ACTIVE_SOCKETS_LOCK:
+            _ACTIVE_SOCKETS.discard(client_sock)
+            _ACTIVE_SOCKETS.discard(upstream_sock)
+        for s in (client_sock, upstream_sock):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _handle_client(client_sock: socket.socket, target_host: str, target_port: int) -> None:
+    if _STOP_EVENT.is_set():
+        try:
+            client_sock.close()
+        except OSError:
+            pass
+        return
+    try:
+        upstream = socket.create_connection((target_host, target_port), timeout=5.0)
+    except OSError:
+        try:
+            client_sock.close()
+        except OSError:
+            pass
+        return
+    _relay_pair(client_sock, upstream)
+
+
+def main() -> int:
+    raw_argv = sys.argv[1:]
+    local_port, remote_port, proxy_command = _parse_ssh_args(raw_argv)
+    sf_str = os.environ.get("COLAB_E2E_STATE_FILE", "").strip()
+    lf_str = os.environ.get("COLAB_E2E_LOG_FILE", "").strip()
+    state_file = Path(sf_str) if sf_str else None
+    log_file = Path(lf_str) if lf_str else None
+
+    env_snapshot = {
+        k: os.environ.get(k)
+        for k in (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "COLAB_E2E_SANDBOX_MARKER",
+        )
+        if k in os.environ
+    }
+
+    st = _read_state(state_file)
+    by_port = st.get("tunnels_by_local_port") or {}
+    cfg = by_port.get(str(local_port), st.get("tunnel") or {})
+    mode = cfg.get("mode", "forward")
+    target_host = cfg.get("target_host", "127.0.0.1")
+    target_port = int(cfg.get("target_port", 0) or 0)
+    drop_after_ms = int(cfg.get("drop_after_ms", 0) or 0)
+    drop_once = bool(cfg.get("drop_once", False))
+
+    _append_audit_log(
+        log_file,
+        {
+            "tool": "ssh",
+            "argv": raw_argv,
+            "local_port": local_port,
+            "remote_port": remote_port,
+            "proxy_command": proxy_command,
+            "tunnel_cfg": cfg,
+            "cwd": os.getcwd(),
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+            "pgid": os.getpgrp(),
+            "env": env_snapshot,
+        },
+    )
+
+    if mode == "exit_255":
+        print("ssh_exchange_identification: simulated exit 255", file=sys.stderr)
+        return 255
+
+    if local_port is None:
+        return 0
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("127.0.0.1", local_port))
+        srv.listen(64)
+        srv.settimeout(min(0.2, max(0.01, drop_after_ms / 1000.0)) if drop_after_ms > 0 else 0.2)
+    except OSError as exc:
+        print(f"channel_setup_fwd_listener_tcpip: bind 127.0.0.1:{local_port} failed: {exc}", file=sys.stderr)
+        srv.close()
+        return 255
+
+    start_mono = time.monotonic()
+    exit_code = 0
+    try:
+        while not _STOP_EVENT.is_set():
+            if drop_after_ms > 0:
+                elapsed_ms = (time.monotonic() - start_mono) * 1000.0
+                remaining_ms = drop_after_ms - elapsed_ms
+                if remaining_ms <= 0:
+                    if drop_once:
+                        _consume_drop_once(state_file, local_port)
+                    _STOP_EVENT.set()
+                    exit_code = 255
+                    break
+                srv.settimeout(min(0.2, max(0.01, remaining_ms / 1000.0)))
+            try:
+                client_sock, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if target_port <= 0:
+                client_sock.close()
+                continue
+            t = threading.Thread(
+                target=_handle_client,
+                args=(client_sock, target_host, target_port),
+                daemon=True,
+            )
+            t.start()
+    finally:
+        _STOP_EVENT.set()
+        _close_all_active_sockets()
+        srv.close()
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

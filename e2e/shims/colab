@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Opaque-box E2E shim for `colab` CLI (google-colab-cli 0.8.0)."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _state_paths() -> Tuple[Optional[Path], Optional[Path]]:
+    sf = os.environ.get("COLAB_E2E_STATE_FILE", "").strip()
+    lf = os.environ.get("COLAB_E2E_LOG_FILE", "").strip()
+    return (Path(sf) if sf else None, Path(lf) if lf else None)
+
+
+def _locked_read_modify_write(state_file: Path, fn: Any) -> Any:
+    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            if state_file.exists() and state_file.read_text(encoding="utf-8").strip():
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+            else:
+                state = {}
+            result, modified = fn(state)
+            if modified:
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".shim_state_",
+                    suffix=".tmp",
+                    dir=str(state_file.parent),
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(state, f, indent=2, sort_keys=True)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_name, state_file)
+                finally:
+                    if os.path.exists(tmp_name):
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+            return result
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _append_audit_log(log_file: Optional[Path], entry: Dict[str, Any]) -> None:
+    if log_file is None:
+        return
+    lock_path = log_file.with_suffix(log_file.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    entry.setdefault("ts", time.time())
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _parse_global_flags(argv: List[str]) -> Tuple[Optional[str], Optional[str], List[str]]:
+    auth_mode: Optional[str] = None
+    config_path: Optional[str] = None
+    rest: List[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--auth" and i + 1 < len(argv) and not rest:
+            auth_mode = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--auth=") and not rest:
+            auth_mode = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--config" and i + 1 < len(argv) and not rest:
+            config_path = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--config=") and not rest:
+            config_path = tok.split("=", 1)[1]
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return auth_mode, config_path, rest
+
+
+def _get_arg_value(args: List[str], flag: str) -> Optional[str]:
+    for i, tok in enumerate(args):
+        if tok == flag and i + 1 < len(args):
+            return args[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _is_worker_launch_cmd(cmd_text: str) -> bool:
+    if not cmd_text:
+        return False
+    unescaped = cmd_text.replace("'\\''", "'")
+    return bool(
+        re.search(r"\bpython(?:3(?:\.\d+)?)?\s+[^\n;|&]*[A-Za-z0-9_]+_server\.py\b", unescaped)
+        or ("start_new_session" in unescaped and "_server.py" in unescaped)
+    )
+
+
+def _session_bucket(state: Dict[str, Any], config_path: Optional[str]) -> List[Dict[str, Any]]:
+    if config_path:
+        by_cfg = state.setdefault("sessions_by_config", {})
+        return by_cfg.setdefault(config_path, [])
+    return state.setdefault("sessions", [])
+
+
+def main() -> int:
+    state_file, log_file = _state_paths()
+    raw_argv = sys.argv[1:]
+    auth_mode, config_path, args = _parse_global_flags(raw_argv)
+    subcmd = args[0] if args else ""
+
+    env_snapshot = {
+        k: os.environ.get(k)
+        for k in (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "COLAB_E2E_SANDBOX_MARKER",
+        )
+        if k in os.environ
+    }
+
+    remote_cmd: Optional[str] = None
+    stdin_txt: str = ""
+    if subcmd in ("ssh", "exec"):
+        if "--" in args:
+            idx = args.index("--")
+            remote_cmd = " ".join(args[idx + 1 :])
+        elif len(args) > 1:
+            remote_cmd = " ".join(args[1:])
+    if subcmd == "exec" and not sys.stdin.isatty():
+        try:
+            stdin_txt = sys.stdin.read()
+        except OSError:
+            stdin_txt = ""
+
+    if subcmd == "exec" and stdin_txt.strip():
+        effective_cmd = f"{remote_cmd}\n{stdin_txt}" if remote_cmd else stdin_txt
+    else:
+        effective_cmd = remote_cmd if remote_cmd else (stdin_txt if stdin_txt else None)
+
+    audit_entry: Dict[str, Any] = {
+        "tool": "colab",
+        "subcmd": subcmd,
+        "argv": raw_argv,
+        "auth_mode": auth_mode,
+        "config_path": config_path,
+        "remote_cmd": remote_cmd,
+        "stdin": stdin_txt if subcmd == "exec" else "",
+        "effective_cmd": effective_cmd,
+        "cwd": os.getcwd(),
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "pgid": os.getpgrp(),
+        "env": env_snapshot,
+    }
+
+    exit_code = 0
+
+    def read_state_only() -> Dict[str, Any]:
+        if state_file is None:
+            return {}
+        return _locked_read_modify_write(state_file, lambda s: (s, False))
+
+    def consume_behavior_counter(bucket_name: str, keys: List[str]) -> bool:
+        if state_file is None:
+            return False
+
+        def _dec(st: Dict[str, Any]) -> Tuple[bool, bool]:
+            beh = st.get("ssh_behavior") or {}
+            counts = beh.get(bucket_name) or {}
+            for k in keys:
+                val = int(counts.get(k, 0) or 0)
+                if val > 0:
+                    counts[k] = val - 1
+                    beh[bucket_name] = counts
+                    st["ssh_behavior"] = beh
+                    return True, True
+            return False, False
+
+        return bool(_locked_read_modify_write(state_file, _dec))
+
+    if subcmd == "version":
+        st = read_state_only()
+        ver = st.get("version", "0.8.0")
+        print(f"Version: {ver}")
+        exit_code = 0
+
+    elif subcmd == "usage":
+        def _consume_usage(st: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+            fail = st.get("usage_fail")
+            if fail:
+                return {"fail": fail}, False
+            seq = st.get("usage_sequence") or []
+            if seq:
+                nxt = seq.pop(0)
+                st["usage"] = nxt
+                return ({"usage": nxt}, True)
+            return ({"usage": st.get("usage", {})}, False)
+
+        if state_file is not None:
+            res = _locked_read_modify_write(state_file, _consume_usage)
+        else:
+            res = {"usage": {"balance_cu": 100.0, "usage_rate_per_hour": 0.0, "active_assignments": 0}}
+
+        if "fail" in res:
+            fail = res["fail"]
+            if fail.get("stdout"):
+                print(fail["stdout"])
+            if fail.get("stderr"):
+                print(fail["stderr"], file=sys.stderr)
+            exit_code = int(fail.get("code", 1))
+        else:
+            u = res.get("usage", {})
+            bal = float(u.get("balance_cu", 100.0))
+            rate = float(u.get("usage_rate_per_hour", 0.0))
+            assigns = int(u.get("active_assignments", 0))
+            print(f"Current balance: {bal:.2f} compute units")
+            print(f"Usage rate: {rate:.2f}/hr")
+            print(f"Active assignments: {assigns}")
+
+    elif subcmd == "sessions":
+        st = read_state_only()
+        sessions = (
+            (st.get("sessions_by_config") or {}).get(config_path, [])
+            if config_path
+            else st.get("sessions", [])
+        )
+        if not sessions:
+            print("[colab] No active sessions found on server.")
+        else:
+            for s in sessions:
+                name = s.get("name", "colabdash-unknown")
+                ep = s.get("endpoint", f"m-s-{name}")
+                hw = s.get("hardware", "L4")
+                shape = s.get("shape", "Standard")
+                variant = s.get("variant", "GPU")
+                print(f"[{name}] {ep} | Hardware: {hw} | Shape: {shape} | Variant: {variant}")
+
+    elif subcmd == "new":
+        sess_name = _get_arg_value(args, "-s") or "colabdash-default"
+        gpu = _get_arg_value(args, "--gpu") or "T4"
+        high_mem = "--high-mem" in args
+
+        def _create_sess(st: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+            fail_cmds = (st.get("ssh_behavior") or {}).get("fail_subcommands") or []
+            if "new" in fail_cmds:
+                return "Simulated colab new failure", False
+            bucket = _session_bucket(st, config_path)
+            bucket[:] = [s for s in bucket if s.get("name") != sess_name]
+            bucket.append(
+                {
+                    "name": sess_name,
+                    "endpoint": f"m-s-{sess_name}",
+                    "hardware": gpu,
+                    "shape": "HighRAM" if high_mem else "Standard",
+                    "variant": "GPU",
+                }
+            )
+            return None, True
+
+        err = _locked_read_modify_write(state_file, _create_sess) if state_file else None
+        if err:
+            print(err, file=sys.stderr)
+            exit_code = 1
+        else:
+            print(f"Created session {sess_name} ({gpu})")
+
+    elif subcmd == "stop":
+        sess_name = _get_arg_value(args, "-s") or ""
+
+        def _stop_sess(st: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+            stop_404 = st.get("stop_404_sessions") or []
+            bucket = _session_bucket(st, config_path)
+            if sess_name in stop_404:
+                return f"404 Session not found: {sess_name}", False
+            before = len(bucket)
+            bucket[:] = [s for s in bucket if s.get("name") != sess_name]
+            return None, len(bucket) != before
+
+        err = _locked_read_modify_write(state_file, _stop_sess) if state_file else None
+        if err:
+            print(err, file=sys.stderr)
+            exit_code = 1
+        else:
+            print(f"Stopped session {sess_name}")
+
+    elif subcmd == "drivemount":
+        st = read_state_only()
+        dm = st.get("drivemount") or {}
+        mode = dm.get("mode", "success")
+        auth_url = dm.get("auth_url", "https://accounts.google.com/o/oauth2/auth?mock=drive")
+        auth_delay_s = float(dm.get("auth_delay_s", 0.0) or 0.0)
+        if auth_delay_s > 0:
+            time.sleep(auth_delay_s)
+        if mode == "success":
+            if state_file:
+                def _mark_mounted(s: Dict[str, Any]) -> Tuple[None, bool]:
+                    s["ismount_drive"] = True
+                    cache_dir = s.get("drive_cache_dir")
+                    if cache_dir:
+                        Path(str(cache_dir)).mkdir(parents=True, exist_ok=True)
+                    return None, True
+
+                _locked_read_modify_write(state_file, _mark_mounted)
+            print("Mounted at /content/drive")
+            exit_code = 0
+        elif mode == "auth_required":
+            print(
+                f"REQUIRED: Google Drive Authorization needed. Please visit:\n\n{auth_url}\n",
+                flush=True,
+            )
+            line = sys.stdin.readline()
+            if not line:
+                print("EOF while waiting for Drive authorization input", file=sys.stderr)
+                exit_code = 1
+            else:
+                if state_file:
+                    def _mark_authed(s: Dict[str, Any]) -> Tuple[None, bool]:
+                        s["ismount_drive"] = True
+                        s["drivemount"] = {**dm, "mode": "success"}
+                        cache_dir = s.get("drive_cache_dir")
+                        if cache_dir:
+                            Path(str(cache_dir)).mkdir(parents=True, exist_ok=True)
+                        return None, True
+
+                    _locked_read_modify_write(state_file, _mark_authed)
+                print("Mounted at /content/drive")
+                exit_code = 0
+        else:
+            if state_file:
+                _locked_read_modify_write(
+                    state_file, lambda s: (s.update({"ismount_drive": False}), True)
+                )
+            print("Google Drive mount failed", file=sys.stderr)
+            exit_code = 1
+
+    elif subcmd == "upload":
+        sess_name = _get_arg_value(args, "-s") or ""
+        positional = [a for a in args[1:] if a != "-s" and a != sess_name]
+        local_path = positional[0] if len(positional) >= 1 else ""
+        remote_path = positional[1] if len(positional) >= 2 else ""
+        if local_path and not Path(local_path).exists():
+            print(f"Upload failed: local file not found: {local_path}", file=sys.stderr)
+            exit_code = 1
+        else:
+            if state_file:
+                _locked_read_modify_write(
+                    state_file,
+                    lambda s: (
+                        s.setdefault("uploaded_files", []).append(
+                            {"session": sess_name, "local": local_path, "remote": remote_path}
+                        ),
+                        True,
+                    ),
+                )
+            print(f"Uploaded {local_path} -> {remote_path}")
+
+    elif subcmd == "ssh":
+        st = read_state_only()
+        ssh_beh = st.get("ssh_behavior") or {}
+        if "--proxy-mode" in args:
+            # Stay open until stdin closes (like SSH ProxyCommand transport)
+            try:
+                sys.stdin.read()
+            except KeyboardInterrupt:
+                pass
+            exit_code = 0
+        else:
+            is_worker_launch = _is_worker_launch_cmd(remote_cmd or "")
+            hang_s = float(ssh_beh.get("hang_seconds", 0.0) or 0.0)
+            hang_subs = list(ssh_beh.get("hang_subcommands") or [])
+            hang_counts = ssh_beh.get("hang_counts") or {}
+            should_hang = False
+            if hang_counts:
+                keys = ["ssh_launch", "ssh"] if is_worker_launch else ["ssh"]
+                should_hang = consume_behavior_counter("hang_counts", keys)
+            elif hang_s > 0:
+                if not hang_subs:
+                    should_hang = True
+                elif "ssh" in hang_subs or (is_worker_launch and "ssh_launch" in hang_subs):
+                    should_hang = True
+
+            if should_hang:
+                if ssh_beh.get("spawn_sleep_child"):
+                    subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if hang_s > 0:
+                    time.sleep(hang_s)
+            elif ssh_beh.get("spawn_sleep_child") and not hang_subs and not hang_counts:
+                subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            fail_subs = list(ssh_beh.get("fail_subcommands") or [])
+            fail_keys = ["ssh_launch", "ssh"] if is_worker_launch else ["ssh"]
+            should_fail = (
+                "ssh" in fail_subs
+                or (is_worker_launch and "ssh_launch" in fail_subs)
+                or consume_behavior_counter("fail_counts", fail_keys)
+            )
+            if should_fail:
+                print("Simulated colab ssh failure", file=sys.stderr)
+                exit_code = 1
+            elif remote_cmd and "tail -n +1 -F" in remote_cmd:
+                # Keep tail open briefly if invoked by legacy baseline
+                time.sleep(0.2)
+            elif remote_cmd and "__WORKER_EXITED__" in remote_cmd:
+                exit_code = 0
+            else:
+                exit_code = 0
+
+    elif subcmd == "exec":
+        st = read_state_only()
+        ssh_beh = st.get("ssh_behavior") or {}
+        mounted = bool(st.get("ismount_drive", False))
+        cmd_str = ((remote_cmd or "") + "\n" + stdin_txt).strip()
+        is_worker_launch = _is_worker_launch_cmd(cmd_str)
+
+        hang_s = float(ssh_beh.get("hang_seconds", 0.0) or 0.0)
+        hang_subs = list(ssh_beh.get("hang_subcommands") or [])
+        hang_counts = ssh_beh.get("hang_counts") or {}
+        if hang_counts and consume_behavior_counter("hang_counts", ["exec"]):
+            if hang_s > 0:
+                time.sleep(hang_s)
+        elif hang_s > 0 and "exec" in hang_subs:
+            time.sleep(hang_s)
+
+        fail_subs = list(ssh_beh.get("fail_subcommands") or [])
+        fail_keys = ["exec_launch", "exec"] if is_worker_launch else ["exec"]
+        should_fail = (
+            "exec" in fail_subs
+            or (is_worker_launch and "exec_launch" in fail_subs)
+            or (is_worker_launch and ssh_beh.get("exec_launch_ok") is False)
+            or consume_behavior_counter("fail_counts", fail_keys)
+        )
+        if should_fail:
+            print("Simulated colab exec failure", file=sys.stderr)
+            exit_code = 1
+        elif "__COLAB_EXEC_STATUS__" in cmd_str:
+            exec_cfg = st.get("exec_worker_status") or {}
+            alive = bool(exec_cfg.get("alive", True))
+            offset = exec_cfg.get("offset")
+            if offset is None:
+                import re
+
+                m_off = re.search(r"offset\s*=\s*(\d+)", cmd_str)
+                offset = int(m_off.group(1)) if m_off else 0
+            lines = list(exec_cfg.get("lines") or ["worker ready"])
+            print(
+                "__COLAB_EXEC_STATUS__"
+                + json.dumps({"alive": alive, "offset": int(offset), "lines": lines})
+            )
+            exit_code = 0
+        elif "__COLAB_DRIVE_CHECK__" in cmd_str:
+            payload: Dict[str, Any] = {"mounted": bool(mounted)}
+            if st.get("drive_cache_dir"):
+                payload["drive_cache_dir"] = str(st["drive_cache_dir"])
+            print("__COLAB_DRIVE_CHECK__" + json.dumps(payload))
+            exit_code = 0
+        elif "ismount" in cmd_str:
+            print("True" if mounted else "False")
+            exit_code = 0
+        else:
+            print("ok")
+            exit_code = 0
+
+    else:
+        print(f"Unknown colab shim subcommand: {subcmd}", file=sys.stderr)
+        exit_code = 2
+
+    audit_entry["exit_code"] = exit_code
+    _append_audit_log(log_file, audit_entry)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

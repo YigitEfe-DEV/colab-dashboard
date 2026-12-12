@@ -124,6 +124,22 @@ wsl bash -lc "pip install google-colab-cli && colab auth login"
 
 Türkçe: Windows'ta yerel `colab` bulunamazsa uygulama otomatik olarak WSL2 içindeki `wsl colab` komutunu kullanır; yukarıdaki komutla WSL2 içinde tek seferlik kurulum ve giriş yapmanız yeterlidir.
 
+### Browser integration view
+
+Colab Dashboard includes a separate browser-compatible status and model-catalog view. It calls the
+existing Rust HTTP API directly and does not load Tauri APIs or modify the desktop application's
+command bridge.
+
+```bash
+cd ui && bun run dev:integration
+```
+
+Open `http://127.0.0.1:5174/integration.html`, start Colab Dashboard, then enter the API URL and
+the key configured in Settings. The key is held in page memory only. For a production build, serve
+`ui/dist/integration.html` and its generated assets from a trusted local origin. The browser may
+require permission to connect from that origin to loopback. See
+[`docs/external-api.md`](docs/external-api.md) for the HTTP contract and deployment guidance.
+
 ### Development mode
 
 ```bash

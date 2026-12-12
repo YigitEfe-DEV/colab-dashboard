@@ -81,7 +81,7 @@ fn is_billable_or_action_tool(name: &str) -> bool {
 }
 
 pub fn mcp_tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "colab_status",
             "description": "Get live Colab service states, boot progress, active VMs, CU balance, and hourly burn rate.",
@@ -229,7 +229,12 @@ pub fn mcp_tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+
+    if let Some(tools) = tools.as_array_mut() {
+        tools.push(crate::mcp_app::gpu_panel_tool_definition());
+    }
+    tools
 }
 
 pub async fn handle_jsonrpc(
@@ -281,6 +286,7 @@ pub async fn handle_jsonrpc(
             id,
             json!({
                 "resources": [
+                    crate::mcp_app::gpu_panel_resource(),
                     {
                         "uri": "colab://status",
                         "name": "Colab Dashboard Status",
@@ -309,6 +315,12 @@ pub async fn handle_jsonrpc(
                 .and_then(|p| p.get("uri"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if uri == crate::mcp_app::GPU_PANEL_RESOURCE_URI {
+                return Some(JsonRpcResponse::ok(
+                    id,
+                    crate::mcp_app::gpu_panel_resource_contents(),
+                ));
+            }
             let content = match uri {
                 "colab://status" => serde_json::to_string_pretty(&state.dashboard_snapshot().await)
                     .unwrap_or_else(|_| "{}".to_string()),
@@ -480,9 +492,15 @@ async fn execute_audited_tool(
             record.replay_recipe = recipe;
             state.upsert_mcp_record(record).await;
             let text = serde_json::to_string_pretty(&result_val).unwrap_or_else(|_| "{}".to_string());
-            json!({
+            let mut response = json!({
                 "content": [{ "type": "text", "text": text }]
-            })
+            });
+            // The GPU panel app reads structured content; other tools keep their
+            // text-only result shape.
+            if tool_name == crate::mcp_app::GPU_PANEL_TOOL {
+                response["structuredContent"] = result_val;
+            }
+            response
         }
         Err(err) => {
             record.status = McpCallStatus::Error;
@@ -557,6 +575,7 @@ async fn dispatch_tool(
     args: &Value,
 ) -> Result<(Value, Option<Value>), String> {
     match tool_name {
+        "colab_gpu_panel" => Ok((crate::mcp_app::gpu_panel_snapshot(state).await, None)),
         "colab_status" => {
             if args.get("refresh_usage").and_then(Value::as_bool).unwrap_or(false) {
                 let _ = colab::get_usage(state).await;
@@ -1188,7 +1207,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
 
         // Call colab_status and verify audit record is saved
         let call_req = JsonRpcRequest {
@@ -1433,5 +1452,207 @@ mod tests {
         assert!(runs[0].result_preview.as_deref().unwrap().ends_with("..."));
 
         server_handle.abort();
+    }
+
+    fn rpc(id: i64, method: &str, params: Option<Value>) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(id)),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    async fn rpc_result(
+        state: &Arc<AppState>,
+        id: i64,
+        method: &str,
+        params: Option<Value>,
+    ) -> JsonRpcResponse {
+        handle_jsonrpc(Arc::clone(state), rpc(id, method, params), "test".to_string())
+            .await
+            .expect("request returns a response")
+    }
+
+    #[tokio::test]
+    async fn gpu_panel_tool_and_resource_follow_the_mcp_apps_contract() {
+        let state = AppState::new(AppConfig::default());
+
+        let listed = rpc_result(&state, 1, "tools/list", None).await;
+        let tools = listed.result.unwrap();
+        let tools = tools["tools"].as_array().unwrap();
+        let panel = tools
+            .iter()
+            .find(|tool| tool["name"] == "colab_gpu_panel")
+            .expect("panel tool is listed");
+        assert_eq!(
+            panel["_meta"]["ui"]["resourceUri"],
+            "ui://colab-dashboard/gpu-panel"
+        );
+        assert_eq!(
+            panel["_meta"]["ui/resourceUri"],
+            "ui://colab-dashboard/gpu-panel"
+        );
+        assert_eq!(panel["_meta"]["ui"]["visibility"], json!(["model", "app"]));
+        assert_eq!(panel["annotations"]["readOnlyHint"], json!(true));
+
+        // Existing tools keep their shape.
+        let status = tools
+            .iter()
+            .find(|tool| tool["name"] == "colab_status")
+            .unwrap();
+        assert!(status.get("_meta").is_none());
+
+        let listed = rpc_result(&state, 2, "resources/list", None).await;
+        let listed = listed.result.unwrap();
+        let resource = listed["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resource| resource["uri"] == "ui://colab-dashboard/gpu-panel")
+            .expect("panel resource is listed")
+            .clone();
+        assert_eq!(resource["mimeType"], "text/html;profile=mcp-app");
+
+        let read = rpc_result(
+            &state,
+            3,
+            "resources/read",
+            Some(json!({ "uri": "ui://colab-dashboard/gpu-panel" })),
+        )
+        .await;
+        let read = read.result.unwrap();
+        let content = &read["contents"][0];
+        assert_eq!(content["uri"], "ui://colab-dashboard/gpu-panel");
+        assert_eq!(content["mimeType"], "text/html;profile=mcp-app");
+        let html = content["text"].as_str().unwrap();
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("colab_gpu_panel"));
+
+        let unknown = rpc_result(
+            &state,
+            4,
+            "resources/read",
+            Some(json!({ "uri": "ui://colab-dashboard/missing" })),
+        )
+        .await;
+        assert_eq!(unknown.error.unwrap().code, -32602);
+    }
+
+    #[tokio::test]
+    async fn gpu_panel_tool_returns_structured_snapshot_without_secrets() {
+        let state = AppState::new(AppConfig {
+            auto_wake: false,
+            mcp_require_approval: false,
+            ..Default::default()
+        });
+        {
+            let mut services = state.services.write().await;
+            let qwen = services.get_mut(&ServiceId::QwenVl).unwrap();
+            qwen.status = ServiceStatus::Running;
+            qwen.tunnel_connected = true;
+            qwen.active_model_id = Some("huihui-qwen38-27b-abliterated".to_string());
+            qwen.resources = Some(crate::state::VmResources {
+                gpu_name: Some("Tesla T4".to_string()),
+                vram_used_gb: Some(12.5),
+                vram_total_gb: Some(15.0),
+                ..Default::default()
+            });
+            let flux = services.get_mut(&ServiceId::Flux).unwrap();
+            flux.status = ServiceStatus::Error;
+            flux.error_message = Some("VM failed".to_string());
+        }
+        {
+            let mut usage = state.usage.write().await;
+            usage.balance_cu = Some(42.5);
+            usage.usage_rate_per_hour = Some(1.25);
+            usage.raw_output = Some("account: user@example.com".to_string());
+        }
+
+        let called = rpc_result(
+            &state,
+            1,
+            "tools/call",
+            Some(json!({ "name": "colab_gpu_panel", "arguments": {} })),
+        )
+        .await;
+        assert!(called.error.is_none());
+        let result = called.result.unwrap();
+        assert_ne!(result["isError"], json!(true));
+
+        let snapshot = &result["structuredContent"];
+        assert_eq!(snapshot["summary"]["total"], 3);
+        assert_eq!(snapshot["summary"]["running"], 1);
+        assert_eq!(snapshot["summary"]["error"], 1);
+        assert_eq!(snapshot["summary"]["sleeping"], 1);
+
+        let services = snapshot["services"].as_array().unwrap();
+        assert_eq!(services.len(), 3);
+        assert_eq!(services[0]["id"], "qwen_vl");
+        assert_eq!(services[0]["label"], "Chat & Vision");
+        assert_eq!(services[0]["status"], "running");
+        assert_eq!(services[0]["tunnel_connected"], json!(true));
+        assert_eq!(services[0]["resources"]["gpu_name"], "Tesla T4");
+        assert_eq!(services[0]["resources"]["vram_used_gb"], 12.5);
+        assert_eq!(services[1]["id"], "flux");
+        assert_eq!(services[1]["status"], "error");
+        assert_eq!(services[1]["error_message"], "VM failed");
+        assert_eq!(services[2]["id"], "tts_tr");
+        assert_eq!(services[2]["status"], "sleeping");
+
+        assert_eq!(snapshot["usage"]["balance_cu"], 42.5);
+        assert_eq!(snapshot["usage"]["usage_rate_per_hour"], 1.25);
+
+        // The text block mirrors the structured content for hosts that only read text.
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(&parsed, snapshot);
+
+        let models = snapshot["models"].as_array().unwrap();
+        assert!(!models.is_empty());
+        let active: Vec<&Value> = models.iter().filter(|model| model["active"] == json!(true)).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["id"], "huihui-qwen38-27b-abliterated");
+        assert_eq!(active[0]["service"], "qwen_vl");
+
+        // Nothing beyond dashboard state leaves the process.
+        let serialized = snapshot.to_string();
+        for forbidden in ["raw_output", "user@example.com", "api_key", "hf_token"] {
+            assert!(!serialized.contains(forbidden), "snapshot leaked {forbidden}");
+        }
+
+        // Other tools keep text-only results.
+        let other = rpc_result(
+            &state,
+            2,
+            "tools/call",
+            Some(json!({ "name": "colab_list_models", "arguments": {} })),
+        )
+        .await;
+        assert!(other.result.unwrap().get("structuredContent").is_none());
+
+        // The panel call is audited like every other tool call.
+        let runs = state.get_mcp_activity(None).await;
+        assert_eq!(runs.last().unwrap().tool_name, "colab_gpu_panel");
+        assert_eq!(runs.last().unwrap().status, McpCallStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn gpu_panel_tool_is_blocked_when_mcp_is_disabled() {
+        let state = AppState::new(AppConfig {
+            mcp_enabled: false,
+            ..Default::default()
+        });
+
+        let resp = rpc_result(
+            &state,
+            1,
+            "tools/call",
+            Some(json!({ "name": "colab_gpu_panel", "arguments": {} })),
+        )
+        .await;
+        let err = resp.error.expect("disabled MCP server returns an error");
+        assert_eq!(err.code, -32000);
+        assert!(err.message.contains("disabled"));
     }
 }

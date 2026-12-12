@@ -1,0 +1,693 @@
+<!doctype html>
+<html lang="en" data-mode="inline">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU Collab</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: var(--color-background-primary, #0b0e14);
+  --surface: var(--color-background-secondary, #111622);
+  --surface-2: var(--color-background-tertiary, #182030);
+  --text: var(--color-text-primary, #e8ebf1);
+  --text-2: var(--color-text-secondary, #9aa4b5);
+  --border: var(--color-border-primary, #242c3c);
+  --info: var(--color-text-info, #7ab4ff);
+  --ok: var(--color-text-success, #4cc38a);
+  --warn: var(--color-text-warning, #f5b942);
+  --danger: var(--color-text-danger, #ff7b72);
+  --danger-bg: var(--color-background-danger, rgba(255, 123, 114, 0.12));
+  --radius: var(--border-radius-md, 10px);
+  --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+  --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: var(--color-background-primary, #f7f8fa);
+    --surface: var(--color-background-secondary, #ffffff);
+    --surface-2: var(--color-background-tertiary, #eef0f4);
+    --text: var(--color-text-primary, #14171f);
+    --text-2: var(--color-text-secondary, #5b6475);
+    --border: var(--color-border-primary, #dfe3ea);
+    --info: var(--color-text-info, #2563eb);
+    --ok: var(--color-text-success, #15803d);
+    --warn: var(--color-text-warning, #b45309);
+    --danger: var(--color-text-danger, #c2410c);
+    --danger-bg: var(--color-background-danger, rgba(194, 65, 12, 0.1));
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+
+.app { display: flex; flex-direction: column; gap: 12px; padding: 14px; min-width: 0; }
+html[data-mode="fullscreen"], html[data-mode="fullscreen"] body { height: 100%; }
+html[data-mode="fullscreen"] body { overflow: hidden; }
+html[data-mode="fullscreen"] .app { height: 100%; overflow: auto; }
+
+.bar { display: flex; align-items: center; gap: 10px; }
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.mark {
+  display: grid; place-items: center; flex: none;
+  width: 28px; height: 28px; border-radius: 8px;
+  background: color-mix(in srgb, var(--info) 16%, transparent); color: var(--info);
+}
+.brand-text { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
+.brand-text strong { font-size: 13px; }
+.brand-text small { color: var(--text-2); font-size: 11px; }
+.pill {
+  margin-left: auto; padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  font-size: 11px; font-weight: 600;
+  background: color-mix(in srgb, var(--text-2) 16%, transparent); color: var(--text-2);
+}
+.pill[data-tone="ok"] { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.pill[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.actions { display: flex; gap: 4px; }
+.icon-btn {
+  display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: 1px solid var(--border); border-radius: 8px; background: transparent; cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) { background: var(--surface-2); }
+.icon-btn:disabled { opacity: 0.5; cursor: default; }
+.icon-btn:focus-visible, .chip:focus-visible, .retry:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+.icon-btn svg { width: 15px; height: 15px; }
+.spin svg { animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin svg { animation: none; } }
+
+.alert {
+  display: flex; align-items: center; gap: 10px; padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); border-radius: var(--radius);
+  background: var(--danger-bg); color: var(--danger);
+}
+.alert span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.retry {
+  flex: none; padding: 4px 10px; border-radius: 7px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent); background: transparent; color: inherit;
+}
+.retry:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+
+.content { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.card, .panel {
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.card { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; min-width: 0; }
+.card-label { color: var(--text-2); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; }
+.card-value { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.card-note { color: var(--text-2); font-size: 11px; overflow-wrap: anywhere; }
+.meter { height: 5px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.meter span { display: block; height: 100%; border-radius: inherit; background: var(--info); }
+.meter[data-tone="warn"] span { background: var(--warn); }
+.meter[data-tone="danger"] span { background: var(--danger); }
+
+.panel { padding: 11px 12px; }
+.panel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }
+.panel-head h2 { margin: 0; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); font-weight: 600; }
+.count {
+  padding: 1px 7px; border-radius: 999px; font-size: 11px;
+  background: var(--surface-2); color: var(--text-2);
+}
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+.chip {
+  padding: 3px 10px; border-radius: 999px; cursor: pointer; font-size: 11px;
+  border: 1px solid var(--border); background: transparent; color: var(--text-2);
+}
+.chip[aria-pressed="true"] { background: var(--surface-2); color: var(--text); border-color: var(--info); }
+
+.services { display: grid; gap: 8px; }
+.service { padding: 9px 10px; border-radius: 8px; background: var(--surface-2); min-width: 0; }
+.service-head { display: flex; align-items: center; gap: 8px; }
+.service-head strong { min-width: 0; overflow-wrap: anywhere; }
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-2); }
+.service[data-tone="ok"] .dot { background: var(--ok); }
+.service[data-tone="warn"] .dot { background: var(--warn); }
+.service[data-tone="danger"] .dot { background: var(--danger); }
+.status { margin-left: auto; font-size: 11px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+.service[data-tone="ok"] .status { color: var(--ok); }
+.service[data-tone="warn"] .status { color: var(--warn); }
+.service[data-tone="danger"] .status { color: var(--danger); }
+.service-meta, .service-error, .service-progress { margin: 5px 0 0; font-size: 11px; overflow-wrap: anywhere; }
+.service-meta { color: var(--text-2); }
+.service-error { color: var(--danger); }
+.service-progress { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
+.service-progress .meter { flex: 1; }
+.progress-detail { flex: none; max-width: 55%; overflow-wrap: anywhere; }
+
+.models { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.model { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); min-width: 0; }
+.model.is-active { outline: 1px solid color-mix(in srgb, var(--ok) 55%, transparent); }
+.model-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.model-main strong { overflow-wrap: anywhere; }
+.model-main code { font: 11px var(--mono); color: var(--text-2); overflow-wrap: anywhere; }
+.tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.tag { padding: 1px 7px; border-radius: 6px; font-size: 10.5px; border: 1px solid var(--border); color: var(--text-2); }
+.tag.badge { border-color: color-mix(in srgb, var(--info) 45%, transparent); color: var(--info); }
+.tag.live { border-color: color-mix(in srgb, var(--ok) 55%, transparent); color: var(--ok); }
+
+.empty { margin: 0; padding: 14px 4px; color: var(--text-2); text-align: center; }
+.skeleton { display: grid; gap: 10px; }
+.skeleton div { height: 58px; border-radius: var(--radius); background: var(--surface-2); animation: pulse 1.4s ease-in-out infinite; }
+.skeleton div:nth-child(2) { height: 150px; }
+@keyframes pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .skeleton div { animation: none; } }
+
+.foot { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--text-2); font-size: 11px; }
+.foot span:last-child { margin-left: auto; }
+</style>
+</head>
+<body>
+<div id="app" class="app" data-state="loading">
+  <header class="bar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+      </span>
+      <div class="brand-text"><strong>GPU Collab</strong><small>Colab Dashboard</small></div>
+    </div>
+    <span id="health" class="pill" data-tone="muted">Connecting…</span>
+    <div class="actions">
+      <button id="refresh" class="icon-btn" type="button" aria-label="Refresh GPU status" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
+      <button id="fullscreen" class="icon-btn" type="button" aria-label="Toggle full screen" aria-pressed="false" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="alert" class="alert" role="alert" hidden>
+    <span id="alert-text"></span>
+    <button id="retry" class="retry" type="button">Retry</button>
+  </div>
+
+  <main id="content" class="content" aria-live="polite" aria-busy="true"></main>
+
+  <footer class="foot"><span id="updated">Waiting for the dashboard…</span><span>Colab Dashboard · MCP</span></footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const PROTOCOL_VERSION = "2026-01-26";
+  const TOOL_NAME = "colab_gpu_panel";
+  const REQUEST_TIMEOUT_MS = 10000;
+  const AUTO_LOAD_DELAY_MS = 600;
+  const MAX_ERROR_LENGTH = 300;
+
+  const SERVICE_LABELS = { qwen_vl: "Chat & Vision", flux: "Image generation", tts_tr: "Turkish speech" };
+  const STATUS_LABELS = { sleeping: "Sleeping", starting: "Starting", running: "Running", stopping: "Stopping", error: "Error" };
+  const STATUS_TONES = { running: "ok", starting: "warn", stopping: "warn", error: "danger", sleeping: "muted" };
+
+  const root = document.documentElement;
+  const app = document.getElementById("app");
+  const content = document.getElementById("content");
+  const alertBox = document.getElementById("alert");
+  const alertText = document.getElementById("alert-text");
+  const retryButton = document.getElementById("retry");
+  const refreshButton = document.getElementById("refresh");
+  const fullscreenButton = document.getElementById("fullscreen");
+  const health = document.getElementById("health");
+  const updated = document.getElementById("updated");
+
+  const state = {
+    snapshot: null,
+    loading: true,
+    refreshing: false,
+    error: null,
+    filter: "all",
+    displayMode: "inline",
+    canFullscreen: false,
+    hostReady: false,
+    updatedAt: null,
+  };
+
+  let nextId = 1;
+  let autoLoadTimer = null;
+  let lastHeight = 0;
+  const pending = new Map();
+
+  // ---------- helpers ----------
+
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [key, value] of Object.entries(props)) {
+        if (value === undefined || value === null || value === false) continue;
+        if (key === "class") node.className = value;
+        else if (key === "text") node.textContent = String(value);
+        else node.setAttribute(key, value === true ? "" : String(value));
+      }
+    }
+    for (const child of children.flat()) {
+      if (child === undefined || child === null || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  const num = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  const list = (value) => (Array.isArray(value) ? value.filter((item) => item && typeof item === "object") : []);
+
+  function gb(value, digits) {
+    const n = num(value);
+    return n === null ? "—" : n.toFixed(digits === undefined ? 1 : digits) + " GB";
+  }
+
+  function cu(value) {
+    const n = num(value);
+    return n === null ? "—" : n.toFixed(2) + " CU";
+  }
+
+  function ratio(used, total) {
+    const u = num(used);
+    const t = num(total);
+    if (u === null || t === null || t <= 0) return null;
+    return Math.max(0, Math.min(100, (u / t) * 100));
+  }
+
+  function meter(percent, label) {
+    const pct = Math.round(percent);
+    const tone = pct >= 92 ? "danger" : pct >= 80 ? "warn" : "info";
+    return el("div", {
+      class: "meter",
+      "data-tone": tone,
+      role: "progressbar",
+      "aria-label": label,
+      "aria-valuemin": "0",
+      "aria-valuemax": "100",
+      "aria-valuenow": String(pct),
+    }, el("span", { style: "width:" + pct + "%" }));
+  }
+
+  function messageOf(error) {
+    const text = error instanceof Error && error.message ? error.message : String(error);
+    return text.length > MAX_ERROR_LENGTH ? text.slice(0, MAX_ERROR_LENGTH) + "…" : text;
+  }
+
+  const serviceLabel = (id) => (typeof id === "string" && SERVICE_LABELS[id]) || String(id || "Unknown").replaceAll("_", " ");
+
+  // ---------- host bridge (MCP Apps ui/* JSON-RPC over postMessage) ----------
+
+  function post(message) {
+    window.parent.postMessage(message, "*");
+  }
+
+  function request(method, params, timeoutMs) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("The host did not answer " + method + "."));
+      }, timeoutMs || REQUEST_TIMEOUT_MS);
+      pending.set(id, {
+        resolve: (value) => { window.clearTimeout(timer); resolve(value); },
+        reject: (error) => { window.clearTimeout(timer); reject(error); },
+      });
+      post({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
+    const message = event.data;
+    if (!message || typeof message !== "object" || message.jsonrpc !== "2.0") return;
+
+    if (typeof message.method !== "string") {
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message || "The host rejected the request."));
+      else entry.resolve(message.result);
+      return;
+    }
+
+    switch (message.method) {
+      case "ui/notifications/tool-result":
+        applyToolResult(message.params);
+        break;
+      case "ui/notifications/host-context-changed":
+        applyHostContext(message.params);
+        break;
+      case "ui/resource-teardown":
+        if (message.id !== undefined) post({ jsonrpc: "2.0", id: message.id, result: {} });
+        break;
+      default:
+        break;
+    }
+  });
+
+  function applyHostContext(context) {
+    if (!context || typeof context !== "object") return;
+    if (context.theme === "light" || context.theme === "dark") root.style.colorScheme = context.theme;
+    const variables = context.styles && context.styles.variables;
+    if (variables && typeof variables === "object") {
+      for (const [name, value] of Object.entries(variables)) {
+        if (/^--[\w-]+$/.test(name) && typeof value === "string" && value !== "") root.style.setProperty(name, value);
+      }
+    }
+    if (typeof context.displayMode === "string") setDisplayMode(context.displayMode);
+    state.canFullscreen = Array.isArray(context.availableDisplayModes) && context.availableDisplayModes.includes("fullscreen");
+  }
+
+  function setDisplayMode(mode) {
+    state.displayMode = mode;
+    root.dataset.mode = mode;
+  }
+
+  function textOf(blocks) {
+    if (!Array.isArray(blocks)) return "";
+    return blocks
+      .map((block) => (block && typeof block === "object" && typeof block.text === "string" ? block.text : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  function snapshotFrom(result) {
+    if (!result || typeof result !== "object") throw new Error("The dashboard returned an unexpected response.");
+    if (result.isError === true) throw new Error(textOf(result.content) || "The dashboard reported an error.");
+    const structured = result.structuredContent;
+    if (structured && typeof structured === "object" && !Array.isArray(structured)) return structured;
+    const text = textOf(result.content);
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object") return parsed;
+      } catch {
+        // fall through to the generic error below
+      }
+    }
+    throw new Error("The dashboard returned an unexpected response.");
+  }
+
+  function applyToolResult(result) {
+    window.clearTimeout(autoLoadTimer);
+    try {
+      state.snapshot = snapshotFrom(result);
+      state.error = null;
+      state.updatedAt = new Date();
+    } catch (error) {
+      state.error = messageOf(error);
+    }
+    state.loading = false;
+    state.refreshing = false;
+    render();
+  }
+
+  async function connect() {
+    window.clearTimeout(autoLoadTimer);
+    state.refreshing = true;
+    state.error = null;
+    render();
+    try {
+      const result = await request("ui/initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        appInfo: { name: "colab-dashboard-gpu-panel", version: "1.0.0" },
+        appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+      });
+      applyHostContext(result && result.hostContext);
+      state.hostReady = true;
+      state.refreshing = false;
+      post({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+      render();
+      // The host forwards the result of the tool call that opened the panel. If
+      // it does not arrive (for example the call is still running), fetch it.
+      autoLoadTimer = window.setTimeout(() => {
+        if (state.snapshot === null) refresh();
+      }, AUTO_LOAD_DELAY_MS);
+    } catch (error) {
+      state.hostReady = false;
+      state.refreshing = false;
+      state.loading = false;
+      state.error = "Could not reach the MCP app host. " + messageOf(error);
+      render();
+    }
+  }
+
+  async function refresh() {
+    if (state.refreshing) return;
+    if (!state.hostReady) {
+      await connect();
+      return;
+    }
+    state.refreshing = true;
+    state.error = null;
+    render();
+    try {
+      applyToolResult(await request("tools/call", { name: TOOL_NAME, arguments: {} }));
+    } catch (error) {
+      state.refreshing = false;
+      state.loading = false;
+      state.error = messageOf(error);
+      render();
+    }
+  }
+
+  async function toggleFullscreen() {
+    const mode = state.displayMode === "fullscreen" ? "inline" : "fullscreen";
+    try {
+      const result = await request("ui/request-display-mode", { mode });
+      setDisplayMode(result && typeof result.mode === "string" ? result.mode : mode);
+    } catch (error) {
+      state.error = messageOf(error);
+    }
+    render();
+  }
+
+  // ---------- rendering ----------
+
+  function summaryCards(snapshot) {
+    const services = list(snapshot.services);
+    const active = services.filter((service) => service.status === "running" || service.status === "starting");
+    const withResources = active.filter((service) => service.resources && typeof service.resources === "object");
+    const gpus = [...new Set(withResources.map((service) => service.resources.gpu_name).filter((name) => typeof name === "string" && name !== ""))];
+
+    let vramUsed = 0;
+    let vramTotal = 0;
+    let vramSeen = false;
+    for (const service of withResources) {
+      const used = num(service.resources.vram_used_gb);
+      const total = num(service.resources.vram_total_gb);
+      if (used !== null && total !== null && total > 0) {
+        vramUsed += used;
+        vramTotal += total;
+        vramSeen = true;
+      }
+    }
+    const vramPercent = vramSeen ? ratio(vramUsed, vramTotal) : null;
+
+    const usage = snapshot.usage && typeof snapshot.usage === "object" ? snapshot.usage : {};
+    const balance = num(usage.balance_cu);
+    const burn = num(usage.usage_rate_per_hour);
+
+    return el("section", { class: "cards", "aria-label": "GPU summary" },
+      el("div", { class: "card" },
+        el("span", { class: "card-label", text: "GPU" }),
+        el("span", { class: "card-value", text: gpus.length > 0 ? gpus.join(", ") : "No active GPU" }),
+        el("span", { class: "card-note", text: active.length + " of " + services.length + " runtimes active" })),
+      el("div", { class: "card" },
+        el("span", { class: "card-label", text: "VRAM" }),
+        el("span", { class: "card-value", text: vramSeen ? gb(vramUsed) + " / " + gb(vramTotal) : "—" }),
+        vramPercent === null ? el("span", { class: "card-note", text: "Reported by active runtimes" }) : meter(vramPercent, "VRAM used")),
+      el("div", { class: "card" },
+        el("span", { class: "card-label", text: "Compute units" }),
+        el("span", { class: "card-value", text: cu(balance) }),
+        el("span", { class: "card-note", text: usage.guardrail_triggered === true ? "Guardrail: " + String(usage.guardrail_reason || "limit reached") : burn === null ? "Burn rate unavailable" : "Burn rate " + burn.toFixed(2) + " CU/h" })));
+  }
+
+  function resourceLine(resources) {
+    const parts = [];
+    const vramUsed = num(resources.vram_used_gb);
+    const vramTotal = num(resources.vram_total_gb);
+    if (vramUsed !== null) parts.push("VRAM " + gb(vramUsed) + (vramTotal === null ? "" : " / " + gb(vramTotal)));
+    const ramUsed = num(resources.ram_used_gb);
+    const ramTotal = num(resources.ram_total_gb);
+    if (ramUsed !== null) parts.push("RAM " + gb(ramUsed) + (ramTotal === null ? "" : " / " + gb(ramTotal)));
+    const diskUsed = num(resources.disk_used_gb);
+    const diskTotal = num(resources.disk_total_gb);
+    if (diskUsed !== null) parts.push("Disk " + gb(diskUsed, 0) + (diskTotal === null ? "" : " / " + gb(diskTotal, 0)));
+    const cores = num(resources.cpu_cores);
+    if (cores !== null) parts.push(cores + " vCPU");
+    if (typeof resources.gpu_name === "string" && resources.gpu_name !== "") parts.unshift(resources.gpu_name);
+    return parts.length > 0 ? el("p", { class: "service-meta", text: parts.join(" · ") }) : null;
+  }
+
+  function serviceRow(service) {
+    const status = typeof service.status === "string" && STATUS_LABELS[service.status] ? service.status : "sleeping";
+    const details = [];
+    if (typeof service.active_model_id === "string" && service.active_model_id !== "") details.push(service.active_model_id);
+    if (status === "running") details.push(service.tunnel_connected === true ? "Tunnel connected" : "Tunnel down");
+
+    const progress = service.progress && typeof service.progress === "object" ? service.progress : null;
+    const percent = progress ? num(progress.percent) : null;
+    const showProgress = progress !== null && percent !== null && (status === "starting" || status === "stopping");
+
+    return el("article", { class: "service", "data-tone": STATUS_TONES[status] || "muted" },
+      el("div", { class: "service-head" },
+        el("span", { class: "dot", "aria-hidden": "true" }),
+        el("strong", { text: serviceLabel(service.id) }),
+        el("span", { class: "status", text: STATUS_LABELS[status] })),
+      details.length > 0 ? el("p", { class: "service-meta", text: details.join(" · ") }) : null,
+      showProgress
+        ? el("div", { class: "service-progress" },
+            meter(percent, serviceLabel(service.id) + " progress"),
+            el("span", { class: "progress-detail", text: String(progress.detail || progress.stage || "") }))
+        : null,
+      typeof service.error_message === "string" && service.error_message !== ""
+        ? el("p", { class: "service-error", text: service.error_message })
+        : null,
+      service.resources && typeof service.resources === "object" ? resourceLine(service.resources) : null);
+  }
+
+  function servicesSection(snapshot) {
+    const services = list(snapshot.services);
+    return el("section", { class: "panel", "aria-label": "Services" },
+      el("div", { class: "panel-head" }, el("h2", { text: "Services" })),
+      services.length === 0
+        ? el("p", { class: "empty", text: "No services reported." })
+        : el("div", { class: "services" }, services.map(serviceRow)));
+  }
+
+  function modelRow(model) {
+    const id = typeof model.id === "string" ? model.id : "";
+    const tags = [serviceLabel(model.service)];
+    if (typeof model.recommended_gpu === "string" && model.recommended_gpu !== "") tags.push(model.recommended_gpu);
+    const vram = num(model.vram_gb);
+    if (vram !== null && vram > 0) tags.push(gb(vram, 0));
+    const badges = [];
+    if (model.supports_vision === true) badges.push("Vision");
+    if (model.supports_voice_clone === true) badges.push("Voice clone");
+
+    return el("li", { class: "model" + (model.active === true ? " is-active" : "") },
+      el("div", { class: "model-main" },
+        el("strong", { text: typeof model.name === "string" && model.name !== "" ? model.name : id || "Unnamed model" }),
+        id ? el("code", { text: id }) : null),
+      el("div", { class: "tags" },
+        tags.map((tag) => el("span", { class: "tag", text: tag })),
+        badges.map((badge) => el("span", { class: "tag badge", text: badge })),
+        model.active === true ? el("span", { class: "tag live", text: "Active" }) : null));
+  }
+
+  function modelsSection(snapshot) {
+    const models = list(snapshot.models);
+    const services = [...new Set(models.map((model) => model.service).filter((id) => typeof id === "string"))];
+    if (state.filter !== "all" && !services.includes(state.filter)) state.filter = "all";
+    const visible = state.filter === "all" ? models : models.filter((model) => model.service === state.filter);
+
+    const chip = (value, label) => {
+      const node = el("button", {
+        class: "chip",
+        type: "button",
+        "aria-pressed": state.filter === value ? "true" : "false",
+        text: label,
+      });
+      node.addEventListener("click", () => {
+        state.filter = value;
+        render();
+      });
+      return node;
+    };
+
+    return el("section", { class: "panel", "aria-label": "Model catalog" },
+      el("div", { class: "panel-head" },
+        el("h2", { text: "Model catalog" }),
+        el("span", { class: "count", text: String(visible.length) })),
+      services.length > 1
+        ? el("div", { class: "chips", role: "group", "aria-label": "Filter models by service" },
+            chip("all", "All"),
+            services.map((id) => chip(id, serviceLabel(id))))
+        : null,
+      visible.length === 0
+        ? el("p", { class: "empty", text: "No models in the catalog." })
+        : el("ul", { class: "models" }, visible.map(modelRow)));
+  }
+
+  function renderContent() {
+    if (state.snapshot === null) {
+      if (state.loading) return [el("div", { class: "skeleton", "aria-label": "Loading GPU status" }, el("div"), el("div"))];
+      return [el("p", { class: "empty", text: state.error ? "No GPU data yet. Retry once the dashboard is reachable." : "No GPU data." })];
+    }
+    return [summaryCards(state.snapshot), servicesSection(state.snapshot), modelsSection(state.snapshot)];
+  }
+
+  function renderHealth() {
+    const summary = state.snapshot && state.snapshot.summary && typeof state.snapshot.summary === "object" ? state.snapshot.summary : null;
+    const errors = summary ? num(summary.error) : null;
+    const running = summary ? num(summary.running) : null;
+    const total = summary ? num(summary.total) : null;
+    if (errors !== null && errors > 0) {
+      health.textContent = errors + (errors === 1 ? " service in error" : " services in error");
+      health.dataset.tone = "danger";
+    } else if (running !== null && running > 0) {
+      health.textContent = running + " of " + (total === null ? "?" : total) + " running";
+      health.dataset.tone = "ok";
+    } else if (summary) {
+      health.textContent = "All sleeping";
+      health.dataset.tone = "muted";
+    } else {
+      health.textContent = state.loading ? "Connecting…" : "Not connected";
+      health.dataset.tone = "muted";
+    }
+  }
+
+  function render() {
+    app.dataset.state = state.loading ? "loading" : state.error ? "error" : "ready";
+    content.setAttribute("aria-busy", state.loading || state.refreshing ? "true" : "false");
+
+    refreshButton.disabled = state.refreshing || !state.hostReady;
+    refreshButton.classList.toggle("spin", state.refreshing);
+    refreshButton.setAttribute("aria-label", state.refreshing ? "Refreshing GPU status" : "Refresh GPU status");
+    fullscreenButton.hidden = !state.canFullscreen;
+    fullscreenButton.setAttribute("aria-pressed", state.displayMode === "fullscreen" ? "true" : "false");
+
+    if (state.error) {
+      alertText.textContent = state.error;
+      alertBox.hidden = false;
+    } else {
+      alertBox.hidden = true;
+    }
+
+    renderHealth();
+
+    if (state.updatedAt) {
+      updated.textContent = "Updated " + state.updatedAt.toLocaleTimeString() + (state.error ? " · showing last known data" : "");
+    } else {
+      updated.textContent = state.loading ? "Waiting for the dashboard…" : "Not connected";
+    }
+
+    content.replaceChildren(...renderContent());
+    reportSize();
+  }
+
+  function reportSize() {
+    const height = Math.ceil(root.getBoundingClientRect().height);
+    if (height > 0 && height !== lastHeight) {
+      lastHeight = height;
+      post({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height } });
+    }
+  }
+
+  // ---------- start ----------
+
+  refreshButton.addEventListener("click", () => { refresh(); });
+  retryButton.addEventListener("click", () => { refresh(); });
+  fullscreenButton.addEventListener("click", () => { toggleFullscreen(); });
+
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(reportSize).observe(root);
+  window.addEventListener("resize", reportSize);
+
+  render();
+  connect();
+})();
+</script>
+</body>
+</html>

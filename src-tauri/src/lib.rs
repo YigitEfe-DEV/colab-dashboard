@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod images;
 pub mod machines;
 pub mod mcp;
+pub mod mcp_app;
 pub mod notifications;
 pub mod state;
 pub mod usage_history;

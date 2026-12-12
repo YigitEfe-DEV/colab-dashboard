@@ -935,7 +935,9 @@ impl AppState {
             stdio_command: exe_path,
             stdio_args: vec!["--mcp".to_string()],
             config_snippet_json: snippet,
-            tools_count: 10,
+            tools_count: crate::mcp::mcp_tool_definitions()
+                .as_array()
+                .map_or(0, Vec::len),
         }
     }
 

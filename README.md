@@ -18,7 +18,7 @@ Incoming API calls wake a sleeping service automatically when auto-wake is enabl
 
 - Concurrent multi-chat in the Chat & Vision playground saves threads to disk (`list_chats`, `create_chat`, `save_chat`, `rename_chat`, `delete_chat`) and keeps background streams running when you switch threads or views.
 - Dual OpenAI & Anthropic routers share one user-configurable `api_port` (default `8765`) and local API key authentication (`Authorization: Bearer <key>` or `x-api-key: <key>`), ready for Codex / OpenAI SDKs (`/openai/v1`) and Claude Code (`/anthropic`).
-- Built-in Model Context Protocol (MCP) server exposed over a configurable HTTP port (`POST http://127.0.0.1:8766/mcp` by default, hot-rebindable live from `MCP` or `Settings`, or shared with `api_port`) and stdio (`colab-dashboard --mcp`, optional `--port <PORT>` / `--url <URL>`) with 10 tools for VM lifecycle, model management, chat/vision, image generation, Turkish TTS, and run history. The `MCP` page shows live calls, optional manual approval mode (`require_approval`), and copyable `mcp_config.json` snippets.
+- Built-in Model Context Protocol (MCP) server exposed over a configurable HTTP port (`POST http://127.0.0.1:8766/mcp` by default, hot-rebindable live from `MCP` or `Settings`, or shared with `api_port`) and stdio (`colab-dashboard --mcp`, optional `--port <PORT>` / `--url <URL>`) with 11 tools for VM lifecycle, model management, chat/vision, image generation, Turkish TTS, run history, and the GPU panel. The `MCP` page shows live calls, optional manual approval mode (`require_approval`), and copyable `mcp_config.json` snippets.
 - On first visit to each view (`dashboard`, `chat`, `flux`, `tts`, `mcp`, `logs`, `settings`), a spotlight coachmark tour highlights active controls and saves section completion in `config.json`. Open the `?` menu in the top bar to replay any section or reset the full tour.
 - The `Logs & Diagnostics` page filters live worker and CLI output by service, level, or search query, and exports `.log`, `.json`, or GitHub Issue Markdown reports (copy to clipboard or save to file). Before export, `hf_token`, `api_key`, Bearer tokens, `hf_*` tokens, OAuth codes, and OS home paths are automatically redacted.
 
@@ -139,6 +139,16 @@ the key configured in Settings. The key is held in page memory only. For a produ
 `ui/dist/integration.html` and its generated assets from a trusted local origin. The browser may
 require permission to connect from that origin to loopback. See
 [`docs/external-api.md`](docs/external-api.md) for the HTTP contract and deployment guidance.
+
+### GPU panel as an MCP App
+
+The MCP server also serves the GPU panel as an MCP App: the read-only `colab_gpu_panel` tool and a
+`ui://colab-dashboard/gpu-panel` HTML resource. Hosts that support MCP Apps, such as T3 Code, render
+the panel in a sandboxed frame under the tool call, with GPU status, VRAM, service health and the
+model catalog. The app receives tool results only, so the API key stays inside the MCP server. See
+[`docs/mcp-app.md`](docs/mcp-app.md) for the contract and setup, and
+[`docs/chatgpt-integration.md`](docs/chatgpt-integration.md) for what a ChatGPT integration can and
+cannot do.
 
 ### Development mode
 

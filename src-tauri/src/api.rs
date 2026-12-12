@@ -792,7 +792,7 @@ async fn mcp_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "transport": ["http", "stdio"],
         "enabled": info.enabled,
         "require_approval": info.require_approval,
-        "tools_count": 10
+        "tools_count": info.tools_count
     }))
 }
 
@@ -1908,5 +1908,77 @@ mod tests {
         assert!(after["services"]["qwen_vl"]["resources"].is_null());
 
         gw_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_gpu_panel_over_http_requires_the_api_key() {
+        let cfg = AppConfig {
+            api_key: Some("sk-panel-key".to_string()),
+            auto_wake: false,
+            ..Default::default()
+        };
+        let state = AppState::new(cfg);
+        let app = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "colab_gpu_panel", "arguments": {} }
+        });
+
+        let unauth = client.post(&url).json(&call).send().await.unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        let authed: Value = client
+            .post(&url)
+            .bearer_auth("sk-panel-key")
+            .header("x-mcp-client", "t3-code")
+            .json(&call)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(authed["result"]["structuredContent"]["summary"]["total"], 3);
+
+        let read = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "ui://colab-dashboard/gpu-panel" }
+        });
+        let read: Value = client
+            .post(&url)
+            .bearer_auth("sk-panel-key")
+            .json(&read)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            read["result"]["contents"][0]["mimeType"],
+            "text/html;profile=mcp-app"
+        );
+        assert!(read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<!doctype html>"));
+
+        // The panel is not published without the key either.
+        let unauth_read = client.post(&url).json(&read).send().await.unwrap();
+        assert_eq!(unauth_read.status(), 401);
+
+        server.abort();
     }
 }
